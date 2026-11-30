@@ -1,0 +1,160 @@
+name: MinBit 3-OS CI & Cross-Platform Bit-Exactness
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64-clang-neon
+            os: macos-latest
+            cc: clang
+            cxx: clang++
+            cmake_args: "-DMINBIT_NATIVE_OPT=ON"
+            bin_path: "build/minbit"
+          - name: linux-x64-gcc-avx2
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            cmake_args: "-DMINBIT_NATIVE_OPT=ON"
+            bin_path: "build/minbit"
+          - name: linux-x64-clang-sse2
+            os: ubuntu-latest
+            cc: clang
+            cxx: clang++
+            cmake_args: "-DMINBIT_NATIVE_OPT=OFF"
+            bin_path: "build/minbit"
+          - name: linux-x64-gcc-scalar
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            cmake_args: "-DMINBIT_NATIVE_OPT=OFF -DCMAKE_CXX_FLAGS=-DMINBIT_FORCE_SCALAR"
+            bin_path: "build/minbit"
+          - name: windows-x64-msvc-avx2
+            os: windows-latest
+            cc: ""
+            cxx: ""
+            cmake_args: "-DMINBIT_NATIVE_OPT=ON"
+            bin_path: "build/Release/minbit.exe"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure CMake
+        shell: bash
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
+
+      - name: Build CLI, Static Lib, Shared Lib, and Tests
+        shell: bash
+        run: |
+          cmake --build build --config Release --parallel
+
+      - name: Run C++ Unit Tests & Pure C11 API Tests (CTest)
+        shell: bash
+        run: |
+          ctest --test-dir build --output-on-failure -C Release
+
+      - name: Run CLI Pipe Streaming & Security Fuzz Suite
+        shell: bash
+        env:
+          MINBIT_BIN: ${{ matrix.bin_path }}
+        run: |
+          python3 tests/fuzz_codec.py
+
+      - name: Run Python Binding Test Suite
+        shell: bash
+        env:
+          PYTHONPATH: python
+          MINBIT_BIN: ${{ matrix.bin_path }}
+        run: |
+          python3 -m unittest discover -s python/tests -v
+
+      - name: Generate Cross-OS Bit-Exactness Archives
+        shell: bash
+        run: |
+          python3 tests/verify_cross_os.py generate \
+            --bin "${{ matrix.bin_path }}" \
+            --out-dir "cross_out/${{ matrix.name }}" \
+            --label "${{ matrix.name }}"
+
+      - name: Upload Cross-OS Archive Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross-${{ matrix.name }}
+          path: cross_out/${{ matrix.name }}
+          retention-days: 1
+
+  sanitizers-and-stress-fuzz:
+    name: Linux ASan + UBSan + 2,000-Attack Stress Fuzz
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run C++ Unit Tests under ASan + UBSan
+        run: |
+          mkdir -p build
+          clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -pthread -Wall -Wextra -Wpedantic -Isrc tests/test_minbit.cpp -o build/test_asan
+          ./build/test_asan
+
+      - name: Run Pure C11 API Tests under ASan + UBSan
+        run: |
+          clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -pthread -Wall -Wextra -Wpedantic -Iinclude -Isrc -c src/c_api.cpp -o build/c_api_asan.o
+          clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Wall -Wextra -Wpedantic -Werror -Iinclude -c tests/test_c_api.c -o build/test_c_api_asan.o
+          clang++ -fsanitize=address,undefined -pthread \
+            build/c_api_asan.o build/test_c_api_asan.o -o build/test_c_api_asan
+          ./build/test_c_api_asan
+
+      - name: Run Adversarial BCJ + 2,000-Corrupt-Stream Stress Fuzzer under ASan + UBSan
+        run: |
+          clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -pthread -Wall -Wextra -Wpedantic -Iinclude -Isrc \
+            tests/fuzz_stress.cpp build/c_api_asan.o -o build/fuzz_stress_asan
+          ./build/fuzz_stress_asan
+
+  cross-os-bit-exact:
+    name: Verify 5-Way Cross-OS / Cross-SIMD Bit-Exactness (macOS == Linux == Windows == Scalar)
+    needs: [build-and-test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download All Platform Archive Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all_cross_artifacts
+          pattern: cross-*
+
+      - name: Build Local Verifier Binary
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target minbit --parallel
+
+      - name: Verify Bit-for-Bit Identical SHA-256 & Cross-Decode Across All 5 Platforms
+        run: |
+          python3 tests/verify_cross_os.py compare \
+            --bin build/minbit \
+            --artifacts-root all_cross_artifacts

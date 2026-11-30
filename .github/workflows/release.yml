@@ -1,0 +1,83 @@
+name: Release Cross-Platform Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Package ${{ matrix.pkg_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg_name: minbit-macos-arm64
+            os: macos-latest
+            cmake_args: "-DMINBIT_NATIVE_OPT=OFF"
+            is_win: false
+          - pkg_name: minbit-linux-x86_64
+            os: ubuntu-latest
+            cmake_args: "-DMINBIT_NATIVE_OPT=OFF"
+            is_win: false
+          - pkg_name: minbit-windows-x64
+            os: windows-latest
+            cmake_args: "-DMINBIT_NATIVE_OPT=OFF"
+            is_win: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure, Build & Test Portable Release
+        shell: bash
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
+          cmake --build build --config Release --parallel
+          ctest --test-dir build --output-on-failure -C Release
+          cmake --install build --config Release --prefix "stage/${{ matrix.pkg_name }}"
+          cp README.md LICENSE FORMAT.md CHANGELOG.md "stage/${{ matrix.pkg_name }}/"
+
+      - name: Create Release Archive
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "${{ matrix.is_win }}" = "true" ]; then
+            (cd stage && 7z a "../dist/${{ matrix.pkg_name }}.zip" "${{ matrix.pkg_name }}")
+          else
+            tar -czf "dist/${{ matrix.pkg_name }}.tar.gz" -C stage "${{ matrix.pkg_name }}"
+          fi
+
+      - name: Upload Release Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.pkg_name }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Release Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 Checksums
+        run: |
+          (cd release_assets && sha256sum * > SHA256SUMS.txt)
+          cat release_assets/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release_assets/*

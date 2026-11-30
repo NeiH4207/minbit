@@ -1,0 +1,408 @@
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "../src/codec/minbit_codec.hpp"
+
+using namespace minbit;
+
+namespace {
+
+void test_hashes() {
+    // Standard CRC-16/CCITT-FALSE check value for ASCII "123456789" is 0x29B1
+    const uint8_t check9[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    assert(crc16_ccitt(check9, 9) == 0x29B1u);
+    assert(crc32(check9, 9) == 0xCBF43926u);
+
+    // Official XXH64 test vectors (seed = 0)
+    assert(Xxh64::hash(nullptr, 0, 0) == 0xEF46DB3751D8E999ULL);
+    // Verify incremental streaming XXH64 == one-shot across every chunk size 1..67
+    std::vector<uint8_t> buf(257);
+    for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>((i * 73 + 19) & 0xFFu);
+    const uint64_t expected = Xxh64::hash(buf.data(), buf.size(), 0);
+    for (size_t step = 1; step <= 67; ++step) {
+        Xxh64 h(0);
+        for (size_t off = 0; off < buf.size(); off += step) {
+            h.update(buf.data() + off, std::min(step, buf.size() - off));
+        }
+        assert(h.digest() == expected);
+    }
+    std::cout << "[PASS] CRC-16/CCITT, IEEE CRC-32, and Streaming XXH64 vectors\n";
+}
+
+void test_prob_tables() {
+    for (int i = -15; i <= 15; ++i) {
+        double x = i * 0.73;
+        double e1 = det_exp(x), e2 = std::exp(x);
+        assert(std::abs(e1 - e2) <= 1e-12 * std::max(1.0, e2));
+    }
+    for (int i = 1; i <= 100; ++i) {
+        double x = i * 0.37;
+        double l1 = det_log(x), l2 = std::log(x);
+        assert(std::abs(l1 - l2) <= 1e-12 * std::max(1.0, std::abs(l2)));
+    }
+
+    const auto& pt = ProbTables::instance();
+    for (int p = 1; p < 4096; ++p) {
+        int s1 = pt.stretch12(p);
+        int s2 = pt.stretch12(4096 - p);
+        assert(s1 == -s2);
+        if (p > 1) assert(pt.stretch12(p) >= pt.stretch12(p - 1));
+    }
+    for (int p = 1; p < 65536; ++p) {
+        int s1 = pt.stretch16(p);
+        int s2 = pt.stretch16(65536 - p);
+        assert(s1 == -s2);
+    }
+    for (int d = ProbTables::SQUASH_MIN + 1; d <= ProbTables::SQUASH_MAX; ++d) {
+        assert(pt.squash(d) >= pt.squash(d - 1));
+    }
+    std::cout << "[PASS] ProbTables + deterministic cross-OS exp/log\n";
+}
+
+void test_bit_history() {
+    const auto& bh = BitHistoryTable::instance();
+    for (int s = 0; s < 256; ++s) {
+        uint8_t u = static_cast<uint8_t>(s);
+        uint8_t d = bh.dual(u);
+        assert(bh.dual(d) == u);
+        assert(bh.next(u, 1) == bh.dual(bh.next(d, 0)));
+        assert(bh.init_prob(u) + bh.init_prob(d) == 4096);
+    }
+    uint8_t s = 0;
+    for (int i = 0; i < 40; ++i) s = bh.next(s, 1);
+    assert(bh.init_prob(s) > 3950);
+    uint8_t after_break = bh.next(s, 0);
+    assert(bh.init_prob(after_break) < bh.init_prob(s));
+    std::cout << "[PASS] BitHistoryTable 256-state exact symmetry & dynamics\n";
+}
+
+void test_arithmetic_coder() {
+    std::mt19937_64 rng(42);
+    std::vector<int> bits;
+    std::vector<uint16_t> probs;
+    const size_t N = 200000;
+    bits.reserve(N);
+    probs.reserve(N);
+
+    double exact_entropy_bits = 0.0;
+    for (size_t i = 0; i < N; ++i) {
+        uint16_t p;
+        if (i % 100 == 0) p = 1;
+        else if (i % 100 == 1) p = 65535;
+        else if (i % 100 == 2) p = 32768;
+        else p = static_cast<uint16_t>(1 + (rng() % 65535));
+
+        double prob1 = static_cast<double>(p) / 65536.0;
+        int bit = (static_cast<double>(rng() & 0xFFFFFFu) / 16777216.0) < prob1 ? 1 : 0;
+        bits.push_back(bit);
+        probs.push_back(p);
+        exact_entropy_bits += -std::log2(bit ? prob1 : (1.0 - prob1));
+    }
+
+    std::vector<uint8_t> encoded;
+    {
+        ArithmeticEncoder enc(encoded);
+        for (size_t i = 0; i < N; ++i) {
+            enc.encode_bit(bits[i], probs[i]);
+        }
+        enc.finish();
+    }
+
+    ArithmeticDecoder dec(encoded.data(), encoded.size());
+    for (size_t i = 0; i < N; ++i) {
+        int got = dec.decode_bit(probs[i]);
+        assert(got == bits[i]);
+    }
+
+    double actual_bits = static_cast<double>(encoded.size()) * 8.0;
+    double overhead_pct = 100.0 * (actual_bits - exact_entropy_bits) / exact_entropy_bits;
+    assert(overhead_pct < 0.15);
+
+    // Adversarial extreme-probability & carry-straddle stress (p=1, p=65535, opposing bits)
+    {
+        std::vector<uint8_t> enc2;
+        std::vector<int> b2;
+        std::vector<uint16_t> p2;
+        constexpr size_t M = 50000;
+        b2.reserve(M);
+        p2.reserve(M);
+        ArithmeticEncoder e2(enc2);
+        for (size_t i = 0; i < M; ++i) {
+            uint16_t p = (i % 4 == 0) ? 1 : ((i % 4 == 1) ? 65535 : ((i % 4 == 2) ? 32768 : static_cast<uint16_t>(1 + (rng() % 65535))));
+            int bit = static_cast<int>(rng() & 1u);
+            b2.push_back(bit);
+            p2.push_back(p);
+            e2.encode_bit(bit, p);
+        }
+        e2.finish();
+        ArithmeticDecoder d2(enc2.data(), enc2.size());
+        for (size_t i = 0; i < M; ++i) {
+            assert(d2.decode_bit(p2[i]) == b2[i]);
+        }
+    }
+
+    std::cout << "[PASS] ArithmeticCoder 200k-bit + 50k extreme-prob fuzz (coding overhead: "
+              << overhead_pct << "%)\n";
+}
+
+void test_mixer_simd_equivalence() {
+    std::mt19937 rng(12345);
+    constexpr size_t N = 80;
+    alignas(32) int16_t x[N];
+    alignas(32) int16_t w_simd[N];
+    alignas(32) int16_t w_scalar[N];
+
+    for (size_t i = 0; i < N; ++i) {
+        w_simd[i] = w_scalar[i] = static_cast<int16_t>((int(rng() % 8001)) - 4000);
+    }
+
+    for (int iter = 0; iter < 5000; ++iter) {
+        for (size_t i = 0; i < N; ++i) {
+            x[i] = (i < 69) ? static_cast<int16_t>((int(rng() % 6144)) - 3072) : 0;
+        }
+        int32_t d1 = LogisticMixer::dot_product(w_simd, x, N);
+        int32_t d2 = LogisticMixer::dot_product_scalar(w_scalar, x, N);
+        assert(d1 == d2);
+
+        int16_t err2 = static_cast<int16_t>((int(rng() % 65535)) - 32767);
+        LogisticMixer::train_weights(w_simd, x, N, err2);
+        LogisticMixer::train_weights_scalar(w_scalar, x, N, err2);
+        for (size_t i = 0; i < N; ++i) {
+            assert(w_simd[i] == w_scalar[i]);
+        }
+    }
+    std::cout << "[PASS] LogisticMixer " << active_simd_name() << " == Scalar bit-exact (5000 iterations)\n";
+}
+
+void test_bcj_bijectivity() {
+    std::mt19937 rng(999);
+    std::vector<uint8_t> orig(16384);
+    for (auto& b : orig) b = static_cast<uint8_t>(rng() & 0xFFu);
+
+    for (size_t i = 16; i + 16 <= orig.size(); i += 16) {
+        orig[i + 3] = 0x94;  // ARM64 BL
+        orig[i + 7] = 0x90;  // ARM64 ADRP
+        orig[i + 8] = 0xE8;  // x86 CALL rel32
+        orig[i + 12] = 0x00;
+    }
+
+    for (auto tid : {TransformId::BCJ_ARM64, TransformId::BCJ_X86}) {
+        std::vector<uint8_t> buf = orig;
+        BcjTransform::forward(tid, buf.data(), buf.size());
+        assert(buf != orig);
+        BcjTransform::inverse(tid, buf.data(), buf.size());
+        assert(buf == orig);
+    }
+
+    // Adversarial dense overlapping x86 E8/E9/00/FF soup (256 KB) — verifies strict bijectivity
+    // on worst-case overlapping call/jmp trigger windows!
+    {
+        static constexpr uint8_t soup_palette[8] = {0xE8, 0xE9, 0x00, 0xFF, 0x01, 0xFE, 0x42, 0x90};
+        std::vector<uint8_t> soup(262144);
+        for (size_t i = 0; i < soup.size(); ++i) {
+            soup[i] = (i & 1u) ? soup_palette[rng() & 7u] : static_cast<uint8_t>(rng() & 0xFFu);
+        }
+        for (auto tid : {TransformId::BCJ_ARM64, TransformId::BCJ_X86}) {
+            std::vector<uint8_t> buf = soup;
+            BcjTransform::forward(tid, buf.data(), buf.size());
+            assert(buf != soup);
+            BcjTransform::inverse(tid, buf.data(), buf.size());
+            assert(buf == soup);
+        }
+    }
+
+    std::cout << "[PASS] BcjTransform ARM64 & x86 strict bijectivity (incl. 256KB adversarial soup)\n";
+}
+
+void test_streaming_and_determinism() {
+    auto verify = [](const std::vector<uint8_t>& data, int level, int threads, size_t bsz = 0) {
+        CompressOptions opt;
+        opt.level = level;
+        opt.threads = threads;
+        opt.block_size = bsz;
+        CompressStats st;
+        auto comp = MinBitCodec::compress(data.data(), data.size(), opt, &st);
+        auto dec = MinBitCodec::decompress(comp.data(), comp.size(), nullptr, threads);
+        assert(dec == data);
+        return comp;
+    };
+
+    // Edge cases
+    verify({}, 0, 1);
+    verify({}, 0, 4);
+    verify({0x42}, 1, 1);
+    verify({'h', 'i', '!'}, 2, 1);
+    verify(std::vector<uint8_t>(32768, 0), 0, 1, 32768);  // Exact 1-block boundary
+    verify(std::vector<uint8_t>(65536, 0xAA), 0, 4, 32768);  // Exact 2-block boundary
+
+    // Repeating text across all 4 levels (0..3)
+    std::string text;
+    for (int i = 0; i < 400; ++i) {
+        text += "MinBit v3 streaming compression: Thuat toan nen toi uu! #" +
+                std::to_string(i) + "\n";
+    }
+    std::vector<uint8_t> tv(text.begin(), text.end());
+    for (int lvl = 0; lvl <= 3; ++lvl) {
+        auto comp = verify(tv, lvl, 1);
+        assert(comp.size() < tv.size() / 8);
+    }
+
+    // Multi-block streaming determinism: -T 1 and -T 4 with identical block_size MUST produce IDENTICAL bytes!
+    std::vector<uint8_t> big;
+    big.reserve(350000);
+    for (int k = 0; k < 12; ++k) {
+        big.insert(big.end(), tv.begin(), tv.end());
+    }
+    auto c_t1 = verify(big, 0, 1, 32768);
+    auto c_t4 = verify(big, 0, 4, 32768);
+    auto c_t8 = verify(big, 0, 8, 32768);
+    assert(c_t1 == c_t4);
+    assert(c_t4 == c_t8);
+
+    // Cross-thread decode: compressed with 1 thread, decoded with 8 threads (and vice versa)
+    assert(MinBitCodec::decompress(c_t1.data(), c_t1.size(), nullptr, 8) == big);
+    assert(MinBitCodec::decompress(c_t8.data(), c_t8.size(), nullptr, 1) == big);
+
+    // Incompressible random data -> RAW fallback bounded to HEADER(12) + BLK_HDR(13) + FOOTER(21) = +46B
+    std::mt19937 rng(777);
+    std::vector<uint8_t> rnd(4096);
+    for (auto& b : rnd) b = static_cast<uint8_t>(rng() & 0xFFu);
+    CompressStats rst;
+    CompressOptions ropt;
+    ropt.level = 1;
+    auto rcomp = MinBitCodec::compress(rnd.data(), rnd.size(), ropt, &rst);
+    assert(rst.raw_fallback);
+    assert(rcomp.size() == rnd.size() + MinBitCodec::HEADER_SIZE_V3 +
+                               MinBitCodec::BLOCK_HEADER_SIZE_V3 + MinBitCodec::FOOTER_SIZE_V3);
+    assert(MinBitCodec::decompress(rcomp.data(), rcomp.size()) == rnd);
+
+    std::cout << "[PASS] Streaming v3, levels 0..3, T1==T4==T8 bit-exact determinism, RAW fallback\n";
+}
+
+void test_security_hardening() {
+    auto expect_throw = [](const std::vector<uint8_t>& bad, int threads = 0, uint64_t max_out = 0) {
+        bool caught = false;
+        try {
+            (void)MinBitCodec::decompress(bad.data(), bad.size(), nullptr, threads, max_out);
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        assert(caught);
+    };
+
+    // 1. Malicious OOM header claiming max_block_size = 1 GiB (even with valid CRC-16!)
+    {
+        std::vector<uint8_t> evil(12, 0);
+        std::memcpy(evil.data(), "MBIT", 4);
+        evil[4] = 3;
+        evil[5] = 0;
+        write_le32(evil.data() + 6, 1024u * 1024u * 1024u);  // 1 GiB > 64 MiB hard cap!
+        write_le16(evil.data() + 10, crc16_ccitt(evil.data(), 10));
+        expect_throw(evil);
+    }
+
+    // 2. Malicious reserved flag bits in v3 header
+    {
+        std::vector<uint8_t> evil(12, 0);
+        std::memcpy(evil.data(), "MBIT", 4);
+        evil[4] = 3;
+        evil[5] = 0x80;  // reserved bit set
+        write_le32(evil.data() + 6, 65536u);
+        write_le16(evil.data() + 10, crc16_ccitt(evil.data(), 10));
+        expect_throw(evil);
+    }
+
+    // Build a valid 3-block archive for tampering tests
+    std::vector<uint8_t> orig(100000);
+    for (size_t i = 0; i < orig.size(); ++i) orig[i] = static_cast<uint8_t>((i * 13 + (i / 1000)) & 0x7Fu);
+    CompressOptions opt;
+    opt.level = 0;
+    opt.threads = 1;
+    opt.block_size = 32768;  // produces 4 blocks (32K, 32K, 32K, ~1.7K)
+    auto valid = MinBitCodec::compress(orig.data(), orig.size(), opt);
+    assert(MinBitCodec::decompress(valid.data(), valid.size()) == orig);
+
+    // 3. Anti-zip-bomb max_output_bytes guard
+    expect_throw(valid, 0, 50000);  // rejects 100 KB archive when cap is 50 KB!
+    assert(MinBitCodec::decompress(valid.data(), valid.size(), nullptr, 4, 100000) == orig);
+
+    // 4. Header bit flip -> caught by header CRC-16
+    for (size_t i = 0; i < 12; ++i) {
+        auto bad = valid;
+        bad[i] ^= 0x01;
+        expect_throw(bad, 4);
+    }
+
+    // 5. Block-swap attack: swap block 0 and block 1 (each block's CRC-32 still passes, MUST fail XXH64!)
+    {
+        const size_t b0_off = 12;
+        const uint32_t b0_csz = read_le32(valid.data() + b0_off + 5);
+        const size_t b0_total = 13 + b0_csz;
+        const size_t b1_off = b0_off + b0_total;
+        const uint32_t b1_csz = read_le32(valid.data() + b1_off + 5);
+        const size_t b1_total = 13 + b1_csz;
+
+        std::vector<uint8_t> swapped;
+        swapped.insert(swapped.end(), valid.begin(), valid.begin() + b0_off);
+        swapped.insert(swapped.end(), valid.begin() + b1_off, valid.begin() + b1_off + b1_total);
+        swapped.insert(swapped.end(), valid.begin() + b0_off, valid.begin() + b0_off + b0_total);
+        swapped.insert(swapped.end(), valid.begin() + b1_off + b1_total, valid.end());
+        expect_throw(swapped, 4);
+    }
+
+    // 6. Trailing garbage after footer -> rejected
+    {
+        auto trailing = valid;
+        trailing.push_back(0x00);
+        expect_throw(trailing, 4);
+    }
+
+    // 7. Truncation at 40 different cut points (both single-thread and 4-thread decode!)
+    for (size_t k = 0; k < 40; ++k) {
+        size_t cut = (k * valid.size()) / 40;
+        std::vector<uint8_t> trunc(valid.begin(), valid.begin() + cut);
+        expect_throw(trunc, 1);
+        expect_throw(trunc, 4);
+    }
+
+    // 8. Payload bit flips in multi-threaded decode (verifies exception unwinding + ThreadJoiner!)
+    for (size_t k = 0; k < 15; ++k) {
+        auto bad = valid;
+        size_t idx = 12 + ((k * 997) % (valid.size() - 12));
+        bad[idx] ^= 0x80;
+        expect_throw(bad, 4);
+    }
+
+    // 9. Pure random garbage inputs
+    std::mt19937 rng(404);
+    for (int trial = 0; trial < 30; ++trial) {
+        std::vector<uint8_t> junk(rng() % 512);
+        for (auto& b : junk) b = static_cast<uint8_t>(rng() & 0xFFu);
+        expect_throw(junk, 2);
+    }
+
+    std::cout << "[PASS] Security hardening: anti-OOM, anti-zip-bomb, CRC-16, block-swap XXH64, MT corrupt unwinding\n";
+}
+
+}  // namespace
+
+int main() {
+    test_hashes();
+    test_prob_tables();
+    test_bit_history();
+    test_arithmetic_coder();
+    test_mixer_simd_equivalence();
+    test_bcj_bijectivity();
+    test_streaming_and_determinism();
+    test_security_hardening();
+    std::cout << "ALL MINBIT UNIT & SECURITY TESTS PASSED!\n";
+    return 0;
+}
