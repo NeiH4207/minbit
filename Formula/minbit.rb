@@ -1,8 +1,8 @@
 class Minbit < Formula
   desc "Cross-platform minimum-bit lossless compressor (Bitwise Context Mixing)"
   homepage "https://github.com/NeiH4207/minbit"
-  url "https://github.com/NeiH4207/minbit/archive/refs/tags/v3.4.0.tar.gz"
-  sha256 "7c032658dc9f8174473db2b489b0a8d8d00ad3e1dc525fcfc6db411ced6833a8"
+  url "https://github.com/NeiH4207/minbit/archive/refs/tags/v3.5.0.tar.gz"
+  sha256 "800abc7c5be77d09b29a15224b22e6103efb807b09fc56775f0586f382745767"
   license "MIT"
   head "https://github.com/NeiH4207/minbit.git", branch: "main"
 
