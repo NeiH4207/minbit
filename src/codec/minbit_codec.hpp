@@ -9,6 +9,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <istream>
 #include <map>
 #include <memory>
@@ -37,15 +38,19 @@ struct CompressOptions {
     size_t block_size = 0;            // 0 = auto (16 MiB for T=1; balanced chunk for T>1; 1-2 MiB for pipes)
     size_t min_block_bytes = 131072;  // Floor for auto block sizing when splitting across threads (128 KiB)
     uint64_t known_input_size = 0;    // Optional hint from regular file size for optimal auto block sizing
+    uint64_t max_memory_bytes = 0;    // 0 = auto 60% physical RAM guard on -T0; >0 = explicit RAM budget cap
     bool auto_transform = true;       // Enable per-block auto-detected BCJ ARM64/x86 filter
     bool allow_raw_fallback = true;
     bool collect_importance = false;
+    std::function<void(uint64_t done_bytes, uint64_t total_hint)> on_progress;
 };
 
 struct DecompressOptions {
     int threads = 0;                  // 0 = auto CPU cores; 1 = single-threaded; >1 = worker count
     uint64_t max_output_bytes = 0;    // 0 = unlimited; >0 = strict anti-zip-bomb output limit
+    uint64_t max_memory_bytes = 0;    // 0 = auto 60% physical RAM guard on -T0; >0 = explicit RAM budget cap
     bool reject_trailing_bytes = true;
+    std::function<void(uint64_t done_bytes, uint64_t total_hint)> on_progress;
 };
 
 struct CompressStats {
@@ -112,6 +117,34 @@ public:
         return static_cast<uint32_t>(req);
     }
 
+    static uint64_t estimated_ram_per_thread(int level) noexcept {
+        switch (std::clamp(level, 0, MAX_LEVEL)) {
+            case 0: return 16ULL * 1024ULL * 1024ULL;
+            case 1: return 24ULL * 1024ULL * 1024ULL;
+            case 2: return 68ULL * 1024ULL * 1024ULL;
+            case 3: return 224ULL * 1024ULL * 1024ULL;
+            default: return 740ULL * 1024ULL * 1024ULL;
+        }
+    }
+
+    static uint32_t resolve_safe_threads(int req, int level, uint64_t max_memory_bytes) noexcept {
+        uint32_t t = resolve_threads(req);
+        if (t <= 1u) return 1u;
+        uint64_t budget = max_memory_bytes;
+        if (budget == 0u && req <= 0) {
+            const uint64_t sys_ram = detect_system_ram_bytes();
+            if (sys_ram > 0u) {
+                budget = (sys_ram / 100u) * 60u;
+            }
+        }
+        if (budget > 0u) {
+            const uint64_t per_thr = estimated_ram_per_thread(level);
+            const uint32_t safe = static_cast<uint32_t>(std::max<uint64_t>(1u, budget / per_thr));
+            if (t > safe) t = safe;
+        }
+        return t;
+    }
+
     static uint32_t choose_block_size(const CompressOptions& opt, uint32_t threads) noexcept {
         if (opt.block_size > 0) {
             return static_cast<uint32_t>(
@@ -170,7 +203,7 @@ public:
                                 CompressStats* stats = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
         const int level = std::clamp(opt.level, 0, MAX_LEVEL);
-        const uint32_t threads = resolve_threads(opt.threads);
+        const uint32_t threads = resolve_safe_threads(opt.threads, level, opt.max_memory_bytes);
         const uint32_t block_size = choose_block_size(opt, threads);
 
         // Emit 12-byte v3 stream header
@@ -189,6 +222,9 @@ public:
         TransformId first_tid = TransformId::NONE;
         Xxh64 xxh;
         std::vector<std::pair<std::string, double>> first_importance;
+        std::atomic<uint64_t> progress_done{0};
+        const bool has_progress = static_cast<bool>(opt.on_progress);
+        static constexpr size_t PROG_STEP = 262144u;  // report every 256 KiB
 
         struct EncJob {
             uint64_t seq = 0;
@@ -222,6 +258,16 @@ public:
             std::vector<uint8_t> payload;
             payload.reserve(bsz / 2 + 64);
 
+            size_t reported = 0;
+            auto bump_progress = [&](size_t cur) {
+                if (has_progress) {
+                    const size_t delta = cur - reported;
+                    reported = cur;
+                    const uint64_t total_d = progress_done.fetch_add(delta, std::memory_order_relaxed) + delta;
+                    opt.on_progress(total_d, opt.known_input_size);
+                }
+            };
+
             if (level == 0) {
                 FastPredictor pred;
                 ArithmeticEncoder enc(payload);
@@ -232,6 +278,9 @@ public:
                         const int y = (b >> bit) & 1;
                         enc.encode_bit(y, p);
                         pred.update(y);
+                    }
+                    if (has_progress && ((i + 1u) & (PROG_STEP - 1u)) == 0u) {
+                        bump_progress(i + 1u);
                     }
                 }
                 enc.finish();
@@ -246,11 +295,17 @@ public:
                         enc.encode_bit(y, p);
                         pred.update(y);
                     }
+                    if (has_progress && ((i + 1u) & (PROG_STEP - 1u)) == 0u) {
+                        bump_progress(i + 1u);
+                    }
                 }
                 enc.finish();
                 if (job.seq == 0 && opt.collect_importance) {
                     res.importance = pred.feature_importance();
                 }
+            }
+            if (has_progress && reported < bsz) {
+                bump_progress(bsz);
             }
 
             if (opt.allow_raw_fallback && payload.size() >= bsz) {
@@ -509,12 +564,15 @@ public:
             throw std::runtime_error("minbit: invalid max_block_size in header (anti-OOM guard)");
         }
 
-        const uint32_t threads = resolve_threads(dopt.threads);
+        const uint32_t threads = resolve_safe_threads(dopt.threads, level, dopt.max_memory_bytes);
         uint64_t comp_bytes_read = HEADER_SIZE_V3;
         uint64_t emitted_raw = 0;
         uint64_t scheduled_raw = 0;
         uint32_t emitted_blocks = 0;
         Xxh64 xxh;
+        std::atomic<uint64_t> dec_progress_done{0};
+        const bool has_dec_progress = static_cast<bool>(dopt.on_progress);
+        static constexpr size_t DEC_PROG_STEP = 262144u;
 
         struct DecJob {
             uint64_t seq = 0;
@@ -527,8 +585,18 @@ public:
 
         auto decode_block = [&](const DecJob& job) -> std::vector<uint8_t> {
             std::vector<uint8_t> raw(job.raw_size);
+            size_t reported = 0;
+            auto bump_dec_progress = [&](size_t cur) {
+                if (has_dec_progress) {
+                    const size_t delta = cur - reported;
+                    reported = cur;
+                    const uint64_t td = dec_progress_done.fetch_add(delta, std::memory_order_relaxed) + delta;
+                    dopt.on_progress(td, 0);
+                }
+            };
             if (job.is_raw) {
                 std::memcpy(raw.data(), job.payload.data(), job.raw_size);
+                if (has_dec_progress) bump_dec_progress(job.raw_size);
             } else {
                 if (level == 0) {
                     FastPredictor pred;
@@ -542,6 +610,9 @@ public:
                             b = static_cast<uint8_t>((b << 1) | y);
                         }
                         raw[i] = b;
+                        if (has_dec_progress && ((i + 1u) & (DEC_PROG_STEP - 1u)) == 0u) {
+                            bump_dec_progress(i + 1u);
+                        }
                     }
                 } else {
                     Predictor pred(PredictorConfig::from_level(level));
@@ -555,7 +626,13 @@ public:
                             b = static_cast<uint8_t>((b << 1) | y);
                         }
                         raw[i] = b;
+                        if (has_dec_progress && ((i + 1u) & (DEC_PROG_STEP - 1u)) == 0u) {
+                            bump_dec_progress(i + 1u);
+                        }
                     }
+                }
+                if (has_dec_progress && reported < job.raw_size) {
+                    bump_dec_progress(job.raw_size);
                 }
                 if (job.tid != TransformId::NONE) {
                     BcjTransform::inverse(job.tid, raw.data(), raw.size());

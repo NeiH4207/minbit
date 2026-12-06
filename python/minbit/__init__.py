@@ -7,13 +7,17 @@ by the ``minbit`` CLI and C library across macOS (ARM64/x86-64), Linux, and Wind
 
 from __future__ import annotations
 
+import builtins
 import ctypes
 import ctypes.util
+import io
 import os
 import platform
+import queue
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Optional, Union
+from typing import Any, BinaryIO, Optional, Union
 
 __all__ = [
     "__version__",
@@ -41,9 +45,10 @@ __all__ = [
     "verify_file",
     "compress_stream",
     "decompress_stream",
+    "open",
 ]
 
-__version__ = "3.1.0"
+__version__ = "3.2.0"
 MINBIT_FORMAT_VERSION = 3
 MINBIT_MAX_LEVEL = 4
 MINBIT_MIN_BLOCK_SIZE = 32 * 1024
@@ -428,7 +433,7 @@ def _to_stats(st: _CStats) -> Stats:
 
 
 def version() -> str:
-    """Return the native libminbit version string (e.g. '3.0.0')."""
+    """Return the native libminbit version string (e.g. '3.2.0')."""
     return _get_lib().minbit_version_string().decode("ascii")
 
 
@@ -669,3 +674,384 @@ def decompress_stream(
         raise cb_exc[0]
     _raise_for_status(lib, rc)
     return _to_stats(st_out)
+
+
+# ---------------------------------------------------------------------------
+# Pythonic Streaming File Interface (`minbit.open`, stdlib gzip/lzma style)
+# ---------------------------------------------------------------------------
+
+_STREAM_CHUNK_BYTES = 256 * 1024  # 256 KiB bounded queue chunks
+_STREAM_QUEUE_DEPTH = 4
+
+
+class _StreamClosedEarly(Exception):
+    """Internal signal to stop background decoder cleanly when reader closes early."""
+
+
+class _MinBitWriteStream(io.RawIOBase):
+    """Bounded-RAM writable raw stream backed by native `compress_stream`."""
+
+    def __init__(
+        self,
+        fileobj: BinaryIO,
+        *,
+        close_file: bool,
+        level: int,
+        threads: int,
+        block_size: int,
+        auto_transform: bool,
+        allow_raw_fallback: bool,
+    ) -> None:
+        super().__init__()
+        self._fileobj = fileobj
+        self._close_file = close_file
+        self._q: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=_STREAM_QUEUE_DEPTH)
+        self._error: Optional[BaseException] = None
+        self._stats: Optional[Stats] = None
+        self._finished = False
+
+        outer = self
+
+        class _QueueReader:
+            def __init__(self) -> None:
+                self._buf = b""
+                self._pos = 0
+                self._eof = False
+
+            def read(self, max_bytes: int = -1) -> bytes:
+                if self._eof:
+                    return b""
+                if self._pos < len(self._buf):
+                    end = len(self._buf) if max_bytes < 0 else min(len(self._buf), self._pos + max_bytes)
+                    out = self._buf[self._pos : end]
+                    self._pos = end
+                    return out
+                while True:
+                    item = outer._q.get()
+                    if item is None:
+                        self._eof = True
+                        return b""
+                    if len(item) == 0:
+                        continue
+                    if max_bytes < 0 or len(item) <= max_bytes:
+                        return item
+                    self._buf = item
+                    self._pos = max_bytes
+                    return item[:max_bytes]
+
+        def _worker() -> None:
+            try:
+                self._stats = compress_stream(
+                    _QueueReader(),  # type: ignore[arg-type]
+                    self._fileobj,
+                    level=level,
+                    threads=threads,
+                    block_size=block_size,
+                    auto_transform=auto_transform,
+                    allow_raw_fallback=allow_raw_fallback,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                self._error = exc
+                # Unblock any main-thread writer waiting on a full queue
+                while True:
+                    try:
+                        self._q.get_nowait()
+                    except queue.Empty:
+                        break
+
+        self._thread = threading.Thread(target=_worker, name="minbit-writer", daemon=True)
+        self._thread.start()
+
+    @property
+    def stats(self) -> Optional[Stats]:
+        """Return compression `Stats` once the stream has been closed."""
+        return self._stats
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return False
+
+    def write(self, b: Any) -> int:
+        if self.closed:
+            raise ValueError("I/O operation on closed file.")
+        if self._error is not None:
+            raise self._error
+        mv = memoryview(b).cast("B")
+        total = len(mv)
+        if total == 0:
+            return 0
+        raw = mv.tobytes()
+        for off in range(0, total, _STREAM_CHUNK_BYTES):
+            chunk = raw[off : off + _STREAM_CHUNK_BYTES]
+            while True:
+                if self._error is not None:
+                    raise self._error
+                try:
+                    self._q.put(chunk, timeout=0.05)
+                    break
+                except queue.Full:
+                    if not self._thread.is_alive():
+                        if self._error is not None:
+                            raise self._error
+                        raise MinBitIOError(_MINBIT_ERR_IO, "compression worker terminated unexpectedly")
+        return total
+
+    def close(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            while self._thread.is_alive():
+                try:
+                    self._q.put(None, timeout=0.05)
+                    break
+                except queue.Full:
+                    if self._error is not None:
+                        break
+            self._thread.join()
+        finally:
+            try:
+                if self._close_file:
+                    self._fileobj.close()
+            finally:
+                super().close()
+        if self._error is not None:
+            err = self._error
+            self._error = None
+            raise err
+
+
+class _MinBitReadStream(io.RawIOBase):
+    """Bounded-RAM readable raw stream backed by native `decompress_stream`."""
+
+    def __init__(
+        self,
+        fileobj: BinaryIO,
+        *,
+        close_file: bool,
+        threads: int,
+        max_output_bytes: int,
+        reject_trailing_bytes: bool,
+    ) -> None:
+        super().__init__()
+        self._fileobj = fileobj
+        self._close_file = close_file
+        self._q: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=_STREAM_QUEUE_DEPTH)
+        self._closed_evt = threading.Event()
+        self._error: Optional[BaseException] = None
+        self._stats: Optional[Stats] = None
+        self._buf = b""
+        self._buf_pos = 0
+        self._eof = False
+        self._finished = False
+
+        outer = self
+
+        class _QueueWriter:
+            def write(self, data: bytes) -> int:
+                n = len(data)
+                for off in range(0, n, _STREAM_CHUNK_BYTES):
+                    chunk = data[off : off + _STREAM_CHUNK_BYTES]
+                    while not outer._closed_evt.is_set():
+                        try:
+                            outer._q.put(chunk, timeout=0.05)
+                            break
+                        except queue.Full:
+                            continue
+                    if outer._closed_evt.is_set():
+                        raise _StreamClosedEarly()
+                return n
+
+        def _worker() -> None:
+            try:
+                self._stats = decompress_stream(
+                    self._fileobj,
+                    _QueueWriter(),  # type: ignore[arg-type]
+                    threads=threads,
+                    max_output_bytes=max_output_bytes,
+                    reject_trailing_bytes=reject_trailing_bytes,
+                )
+            except _StreamClosedEarly:
+                return
+            except BaseException as exc:  # noqa: BLE001
+                if not self._closed_evt.is_set():
+                    self._error = exc
+            finally:
+                while not self._closed_evt.is_set():
+                    try:
+                        self._q.put(None, timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+
+        self._thread = threading.Thread(target=_worker, name="minbit-reader", daemon=True)
+        self._thread.start()
+
+    @property
+    def stats(self) -> Optional[Stats]:
+        """Return decompression `Stats` once EOF has been reached."""
+        return self._stats
+
+    def readable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return False
+
+    def readinto(self, b: Any) -> int:
+        if self.closed:
+            raise ValueError("I/O operation on closed file.")
+        mv = memoryview(b).cast("B")
+        cap = len(mv)
+        if cap == 0:
+            return 0
+
+        if self._buf_pos < len(self._buf):
+            take = min(cap, len(self._buf) - self._buf_pos)
+            mv[:take] = self._buf[self._buf_pos : self._buf_pos + take]
+            self._buf_pos += take
+            return take
+
+        if self._eof:
+            if self._error is not None:
+                err = self._error
+                self._error = None
+                raise err
+            return 0
+
+        while True:
+            item = self._q.get()
+            if item is None:
+                self._eof = True
+                self._thread.join()
+                if self._error is not None:
+                    err = self._error
+                    self._error = None
+                    raise err
+                return 0
+            if len(item) == 0:
+                continue
+            take = min(cap, len(item))
+            mv[:take] = item[:take]
+            if take < len(item):
+                self._buf = item
+                self._buf_pos = take
+            else:
+                self._buf = b""
+                self._buf_pos = 0
+            return take
+
+    def close(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self._closed_evt.set()
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        self._thread.join()
+        try:
+            if self._close_file:
+                self._fileobj.close()
+        finally:
+            super().close()
+
+
+def open(  # noqa: A001
+    filename: Union[PathLike, BinaryIO],
+    mode: str = "rb",
+    *,
+    level: int = 2,
+    threads: int = 0,
+    block_size: int = 0,
+    auto_transform: bool = True,
+    allow_raw_fallback: bool = True,
+    max_output_bytes: int = 0,
+    reject_trailing_bytes: bool = True,
+    encoding: Optional[str] = None,
+    errors: Optional[str] = None,
+    newline: Optional[str] = None,
+) -> Union[io.BufferedReader, io.BufferedWriter, io.TextIOWrapper]:
+    """Open a `.mbit` compressed file in binary or text mode with bounded streaming RAM.
+
+    Matches Python stdlib ``gzip.open`` / ``lzma.open`` semantics:
+      - ``mode``: ``"r"``/``"rb"`` (binary read), ``"w"``/``"wb"`` (binary write),
+        ``"x"``/``"xb"`` (exclusive binary write), ``"rt"`` (text read),
+        ``"wt"`` (text write), ``"xt"`` (exclusive text write).
+      - ``filename`` may be a path (``str`` / ``os.PathLike``) or an already-open
+        binary file-like object (which is left open when the returned stream closes).
+    """
+    if "t" in mode:
+        if "b" in mode:
+            raise ValueError(f"Invalid mode: {mode!r}")
+    else:
+        if encoding is not None:
+            raise ValueError("Argument 'encoding' not supported in binary mode")
+        if errors is not None:
+            raise ValueError("Argument 'errors' not supported in binary mode")
+        if newline is not None:
+            raise ValueError("Argument 'newline' not supported in binary mode")
+
+    if mode in ("r", "rb", "rt"):
+        is_write = False
+        disk_mode = "rb"
+        _make_decompress_opt(threads, max_output_bytes, reject_trailing_bytes)
+    elif mode in ("w", "wb", "wt"):
+        is_write = True
+        disk_mode = "wb"
+        _make_compress_opt(level, threads, block_size, auto_transform, allow_raw_fallback)
+    elif mode in ("x", "xb", "xt"):
+        is_write = True
+        disk_mode = "xb"
+        _make_compress_opt(level, threads, block_size, auto_transform, allow_raw_fallback)
+    else:
+        raise ValueError(f"Invalid mode: {mode!r} (expected r/rb/rt, w/wb/wt, or x/xb/xt)")
+
+    if isinstance(filename, (str, bytes, os.PathLike)):
+        fileobj: BinaryIO = builtins.open(filename, disk_mode)  # type: ignore[assignment]
+        close_file = True
+    elif hasattr(filename, "read") or hasattr(filename, "write"):
+        fileobj = filename
+        close_file = False
+    else:
+        raise TypeError("filename must be a str, bytes, os.PathLike, or binary file-like object")
+
+    try:
+        if is_write:
+            raw_stream: io.RawIOBase = _MinBitWriteStream(
+                fileobj,
+                close_file=close_file,
+                level=level,
+                threads=threads,
+                block_size=block_size,
+                auto_transform=auto_transform,
+                allow_raw_fallback=allow_raw_fallback,
+            )
+            buffered: Union[io.BufferedReader, io.BufferedWriter] = io.BufferedWriter(raw_stream)
+        else:
+            raw_stream = _MinBitReadStream(
+                fileobj,
+                close_file=close_file,
+                threads=threads,
+                max_output_bytes=max_output_bytes,
+                reject_trailing_bytes=reject_trailing_bytes,
+            )
+            buffered = io.BufferedReader(raw_stream)
+    except BaseException:
+        if close_file:
+            fileobj.close()
+        raise
+
+    if "t" in mode:
+        return io.TextIOWrapper(buffered, encoding=encoding, errors=errors, newline=newline)
+    return buffered

@@ -21,10 +21,10 @@ brew install NeiH4207/minbit/minbit
 ```
 
 ### Python (`pip`)
-Prebuilt native wheels for **macOS (ARM64 & Intel)**, **Linux (`manylinux_2_28` x86-64 & aarch64)**, and **Windows (x64)** — zero compiler or runtime dependencies required:
+Prebuilt native wheels for **macOS (ARM64 & Intel)**, **Linux (`manylinux_2_28` x86-64 & aarch64)**, and **Windows (x64)** — zero compiler or runtime dependencies required, with automatic x86-64 runtime **AVX2 / SSSE3 / SSE2** dispatch:
 ```bash
 pip install minbit
-python -m minbit --version
+minbit --version
 ```
 
 ### Prebuilt Binaries (macOS ARM64, Linux x86-64, Windows x64)
@@ -34,11 +34,11 @@ Download CLI + `libminbit` + `include/minbit.h` directly from [GitHub Releases](
 
 ## Key Features
 
-- **100% Bit-Exact Cross-Platform Archives**: An archive compressed on **Windows (x86-64 AVX2/SSE2)**, **Linux (GCC/Clang x86-64/ARM64)**, or **macOS (Apple Silicon ARM64 NEON)** is guaranteed **bit-for-bit identical** and cross-decodable everywhere:
-  - Unified SIMD [`LogisticMixer`](src/core/mixer.hpp) (`AVX2 _mm256_mulhrs_epi16` == `ARM64 NEON vqrdmulhq_s16` == `SSSE3 _mm_mulhrs_epi16` == scalar `(x * err2 + 16384) >> 15`).
+- **100% Bit-Exact Cross-Platform Archives & Runtime SIMD Dispatch**: An archive compressed on **Windows (x86-64)**, **Linux (GCC/Clang x86-64/ARM64)**, or **macOS (Apple Silicon ARM64 NEON / Intel)** is guaranteed **bit-for-bit identical** and cross-decodable everywhere:
+  - Unified SIMD [`LogisticMixer`](src/core/mixer.hpp) (`AVX2 _mm256_mulhrs_epi16` == `ARM64 NEON vqrdmulhq_s16` == `SSSE3 _mm_mulhrs_epi16` == scalar `(x * err2 + 16384) >> 15`), with **automatic x86-64 CPUID runtime dispatch** (`AVX2` → `SSSE3` → `SSE2`) in portable binaries and PyPI wheels.
   - Self-contained IEEE-754 deterministic `det_exp` / `det_log` / `det_round` in [`src/core/simd.hpp`](src/core/simd.hpp) (no OS `libm` ULP divergence).
-- **Streaming Chunked Format (`.mbit` v3) & Security Hardening** ([`src/codec/minbit_codec.hpp`](src/codec/minbit_codec.hpp)):
-  - Bounded-RAM pipelined multi-threaded compression & decompression for arbitrarily large files and Unix/Windows `stdin`/`stdout` pipes (`-` path).
+- **Streaming Chunked Format (`.mbit` v3), RAM Safety & Security Hardening** ([`src/codec/minbit_codec.hpp`](src/codec/minbit_codec.hpp)):
+  - Bounded-RAM pipelined multi-threaded compression & decompression for arbitrarily large files and Unix/Windows `stdin`/`stdout` pipes (`-` path), with **automatic 60% physical RAM thread capping on `-T0`**, explicit `--mem-mb <N>` memory budget, and live `stderr` progress/ETA on interactive terminals.
   - Header **CRC-16/CCITT**, per-block **IEEE CRC-32**, whole-stream **XXH64** + exact length/block-count footer, hard 64 MiB anti-OOM ceiling, and configurable `--max-out-mb` anti-zip-bomb guard.
   - Strict bijective per-block ARM64 (`BL`+`ADRP`) and x86 (`E8`/`E9`) BCJ filters ([`src/transforms/bcj_transform.hpp`](src/transforms/bcj_transform.hpp)) + automatic incompressible `RAW` fallback.
 - **Multi-Modal Adaptive Modeling**:
@@ -46,9 +46,9 @@ Download CLI + `libminbit` + `include/minbit.h` directly from [GitHub Releases](
   - Lexical UTF-8 `WordModel` with unfragmented word/bigram/trigram/skip-bigram, `PrevLine` column alignment, and `<tag>`/bracket nesting ([`src/models/word_model.hpp`](src/models/word_model.hpp)).
   - Out-of-sample cross-validated modular AMDF row/pixel stride discovery (`sx ∈ {1,2,3,4}`), 6-tap fixed-point 2D NLMS Wiener filter, and **16-bit carry-aware MSB/LSB prediction** for 16-bit medical imagery & PCM audio ([`src/models/record_model.hpp`](src/models/record_model.hpp), [`src/models/linear_model.hpp`](src/models/linear_model.hpp)).
 - **Pareto Preset Spectrum (`-0` .. `-4`)**:
-  - `-0` (`FastPredictor`, ~12 MB RAM/thread): matches `zstd -22` / `xz -9e` multi-core compression speed while producing **12%–30% smaller** files.
-  - `-2` (~58 MB RAM/thread) & `-3` (~210 MB RAM/thread): high-ratio general archival surpassing `zpaq -m5` on Silesia, Canterbury, Calgary, and `enwik8_10m`.
-  - `-4` (Ultra 64 MiB, ~710 MB RAM/thread): 512 MiB `ContextMap` + 64 MiB sliding window surpassing `zpaq -m5` on **full 100 MB `enwik8`** (`1.5662 bpb`) and `silesia/webster` (`1.0923 bpb`).
+  - `-0` (`FastPredictor`, ~16 MB RAM/thread): matches `zstd -22` / `xz -9e` multi-core compression speed while producing **12%–30% smaller** files.
+  - `-2` (~68 MB RAM/thread) & `-3` (~224 MB RAM/thread): high-ratio general archival surpassing `zpaq -m5` on Silesia, Canterbury, Calgary, and `enwik8_10m`.
+  - `-4` (Ultra 64 MiB, ~740 MB RAM/thread): 512 MiB `ContextMap` + 64 MiB sliding window surpassing `zpaq -m5` on **full 100 MB `enwik8`** (`1.5662 bpb`) and `silesia/webster` (`1.0923 bpb`).
 
 ---
 
@@ -86,9 +86,11 @@ Download CLI + `libminbit` + `include/minbit.h` directly from [GitHub Releases](
 | `xml` | 5,345,280 | 451,540 | 430,566 | 434,900 | 379,649 | 326,945 | 321,563 | 300,645 | **295,212*** |
 | **TOTAL** | **211,938,580** | 52,363,658 | 49,564,563 | 48,456,100 | 48,035,603 | 39,112,522 | 42,625,116 | 39,764,930 | **38,673,757*** |
 | **Ratio / bpb** | `100% / 8.00` | `24.71% / 1.98` | `23.39% / 1.87` | `22.86% / 1.83` | `22.66% / 1.81` | `18.45% / 1.48` | `20.11% / 1.61` | `18.76% / 1.50` | **`18.25% / 1.46`** |
-| **Enc / Dec MB/s** | — | `2.51 / 573.1` | `0.73 / 268.2` | `2.61 / 112.7` | `9.70 / 8.67` | `0.46 / 0.45` | **`2.40 / 2.11`** | `0.90 / 0.87` | `0.56 / 0.54` |
+| **Enc / Dec MB/s** | — | `2.51 / 573.1` *(1T)* | `0.73 / 268.2` *(1T)* | `2.61 / 112.7` *(1T)* | `9.70 / 8.67` *(1T)* | `0.46 / 0.45` *(MT)* | **`2.40 / 2.11`** *(12T)* | `0.90 / 0.87` *(12T)* | `0.56 / 0.54` *(12T)* |
 
-> **Honest Trade-Off Note**: Context mixing decoders are symmetric with their encoders (`~2.1–4.3 MB/s` multi-core on `-0`, `~0.5–1.6 MB/s` on `-2/-3`), unlike LZ77/LZMA decoders (`110–660 MB/s`). Use MinBit when **minimizing storage/bandwidth bytes** matters most (archival, medical/scientific datasets, release payloads, cold backups).
+> **Honest Positioning & Trade-Offs**:
+> - **vs. LZ77/LZMA codecs (`zstd`, `brotli`, `xz`)**: Context mixing decoders are symmetric with their encoders (`~2.1–4.3 MB/s` multi-core on `-0`, `~0.5–1.6 MB/s` on `-2/-3`; single-thread `-0` is `~0.4–0.6 MB/s`), unlike LZ decoders (`110–660 MB/s`). Throughput numbers in the table above explicitly note thread counts (`1T` vs `MT`/`12T`). Choose LZ codecs for latency-critical hot reads; choose MinBit when **minimizing storage/bandwidth bytes** matters most (archival, medical/scientific datasets, release payloads, cold backups).
+> - **vs. extreme research CM/neural compressors (`paq8px`, `cmix`, `nncp`)**: Specialized multi-GB / multi-hour engines with format-specific preprocessors (JPEG/PDF/DEFLATE/EXE parsers) achieve even higher ratios on Hutter Prize / Silesia, at the cost of much higher RAM, slower speed, and non-embeddable complexity. MinBit targets the practical **embeddable library sweet spot**: zero dependencies, stable C11 ABI + Python wheels, bounded-RAM streaming, multi-core parallelism, and a single general-purpose engine beating `zpaq -m5` across all 5 standard corpora.
 
 ---
 
@@ -130,14 +132,22 @@ if (minbit_compress_alloc(src, src_sz, &comp, &comp_sz, &copt) == MINBIT_OK) {
 ```
 Also provides caller-buffer (`minbit_compress_buffer` / `minbit_decompress_buffer`), streaming file (`minbit_compress_file` / `minbit_decompress_file` / `minbit_verify_file`), and custom I/O callback streaming (`minbit_compress_stream_cb` / `minbit_decompress_stream_cb`).
 
-### Python Package (`python/minbit`)
+### Python Package (`pip install minbit`)
 ```python
 import minbit
 
+# One-shot bytes API
 comp = minbit.compress(data, level=2, threads=0)
 raw  = minbit.decompress(comp, max_output_bytes=64 * 1024 * 1024)
 
-# Bounded-RAM streaming files & file-like objects
+# Stdlib-style streaming open() (binary & UTF-8 text modes, bounded RAM)
+with minbit.open("archive.txt.mbit", "wt", level=0, encoding="utf-8") as f:
+    f.write("Hello MinBit streaming!\n")
+
+with minbit.open("archive.txt.mbit", "rt", encoding="utf-8") as f:
+    print(f.read())
+
+# Direct C-level bounded-RAM file & integrity verification API
 stats = minbit.compress_file("scan.dcm", "scan.dcm.mbit", level=0, threads=0)
 minbit.verify_file("scan.dcm.mbit")
 minbit.decompress_file("scan.dcm.mbit", "scan_restored.dcm")
@@ -145,24 +155,23 @@ minbit.decompress_file("scan.dcm.mbit", "scan_restored.dcm")
 
 ### CLI Examples
 ```bash
-# Fast multi-core compression (matches zstd -22 / xz -9e encode speed, 12–19% smaller files)
-./build/minbit c -0 -T0 input.dat output.mbit
+# Fast multi-core compression (auto RAM-safe threads + live TTY progress/ETA)
+minbit c -0 -T0 input.dat output.mbit
 
-# High-ratio multi-core compression
-./build/minbit c -2 -T0 input.dat output.mbit
+# High-ratio multi-core compression with explicit RAM cap (e.g. 2 GiB budget)
+minbit c -3 -T0 --mem-mb 2048 input.dat output.mbit
 
-# Maximum compression ratio (-3) or Ultra 64 MiB Archival (-4 for enwik8/enwik9)
-./build/minbit c -3 -T0 --block-kb 8192 input.dat output.mbit
-./build/minbit c -4 -T0 enwik8 enwik8.mbit
+# Ultra 64 MiB Archival (-4 for enwik8/enwik9; auto-caps threads to 60% physical RAM)
+minbit c -4 -T0 enwik8 enwik8.mbit
 
 # Unix/Windows streaming pipe (bounded RAM for arbitrarily large archives)
-tar cf - my_folder/ | ./build/minbit c -0 -T0 - my_folder.tar.mbit
+tar cf - my_folder/ | minbit c -0 -T0 - my_folder.tar.mbit
 
 # Decompress with anti-zip-bomb cap (automatically parallelizes across blocks)
-./build/minbit d --max-out-mb 1024 output.mbit restored.dat
+minbit d --max-out-mb 1024 output.mbit restored.dat
 
 # Verify archive integrity without writing output
-./build/minbit t output.mbit
+minbit t output.mbit
 ```
 
 ## Documentation & License

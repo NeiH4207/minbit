@@ -24,7 +24,7 @@ extern "C" {
  */
 
 #define MINBIT_VERSION_MAJOR 3
-#define MINBIT_VERSION_MINOR 1
+#define MINBIT_VERSION_MINOR 2
 #define MINBIT_VERSION_PATCH 0
 
 #define MINBIT_FORMAT_VERSION 3u
@@ -92,7 +92,7 @@ typedef struct minbit_stats {
 
 typedef struct minbit_header_info {
     uint32_t format_version;     /* 1, 2, or 3 */
-    int      level;              /* 0..3 */
+    int      level;              /* 0..4 */
     uint32_t max_block_size;     /* v3 max block size (0 for v1/v2) */
     uint64_t original_size_hint; /* populated for legacy v1/v2; 0 for streaming v3 */
 } minbit_header_info_t;

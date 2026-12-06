@@ -140,6 +140,13 @@ public:
         m1.finish_predict(vaddvq_s32(a1));
         m2.finish_predict(vaddvq_s32(a2));
         m3.finish_predict(vaddvq_s32(a3));
+#elif MINBIT_X86_RUNTIME_DISPATCH
+        int32_t sums[4];
+        x86_dispatch().dot4(w0, w1, w2, w3, x, n, sums);
+        m0.finish_predict(sums[0]);
+        m1.finish_predict(sums[1]);
+        m2.finish_predict(sums[2]);
+        m3.finish_predict(sums[3]);
 #else
         m0.finish_predict(dot_product(w0, x, n));
         m1.finish_predict(dot_product(w1, x, n));
@@ -200,6 +207,8 @@ public:
             };
             upd(w0, ev0); upd(w1, ev1); upd(w2, ev2); upd(w3, ev3);
         }
+#elif MINBIT_X86_RUNTIME_DISPATCH
+        x86_dispatch().upd4(w0, w1, w2, w3, x, n, e0, e1, e2, e3);
 #else
         if (e0) train_weights(w0, x, n, e0);
         if (e1) train_weights(w1, x, n, e1);
@@ -253,6 +262,12 @@ public:
         m0.finish_predict(vaddvq_s32(a0));
         m1.finish_predict(vaddvq_s32(a1));
         m2.finish_predict(vaddvq_s32(a2));
+#elif MINBIT_X86_RUNTIME_DISPATCH
+        int32_t sums[3];
+        x86_dispatch().dot3(w0, w1, w2, x, n, sums);
+        m0.finish_predict(sums[0]);
+        m1.finish_predict(sums[1]);
+        m2.finish_predict(sums[2]);
 #else
         m0.finish_predict(dot_product(w0, x, n));
         m1.finish_predict(dot_product(w1, x, n));
@@ -306,6 +321,8 @@ public:
             };
             upd(w0, ev0); upd(w1, ev1); upd(w2, ev2);
         }
+#elif MINBIT_X86_RUNTIME_DISPATCH
+        x86_dispatch().upd3(w0, w1, w2, x, n, e0, e1, e2);
 #else
         if (e0) train_weights(w0, x, n, e0);
         if (e1) train_weights(w1, x, n, e1);
@@ -351,6 +368,8 @@ public:
             acc1 = vmlal_s16(acc1, vget_high_s16(wv), vget_high_s16(xv));
         }
         return vaddvq_s32(vaddq_s32(acc0, acc1));
+#elif MINBIT_X86_RUNTIME_DISPATCH
+        return x86_dispatch().dot1(w, x, n);
 #elif MINBIT_SIMD_SSE2
         __m128i acc = _mm_setzero_si128();
         for (size_t i = 0; i < n; i += 8) {
@@ -393,6 +412,8 @@ public:
             nw = vminq_s16(vmaxq_s16(nw, wmin), wmax);
             vst1q_s16(w + i, nw);
         }
+#elif MINBIT_X86_RUNTIME_DISPATCH
+        x86_dispatch().upd1(w, x, n, err2);
 #elif MINBIT_SIMD_SSSE3
         const __m128i ev = _mm_set1_epi16(err2);
         const __m128i wmin = _mm_set1_epi16(W_MIN);
@@ -441,6 +462,259 @@ private:
         shuf = _mm_shuffle_epi32(sum, _MM_SHUFFLE(1, 0, 3, 2));
         sum = _mm_add_epi32(sum, shuf);
         return _mm_cvtsi128_si32(sum);
+    }
+#endif
+
+#if MINBIT_X86_RUNTIME_DISPATCH
+    // Runtime-dispatched x86-64 kernels (AVX2 / SSSE3 / SSE2) compiled into portable
+    // x86-64 binaries so PyPI wheels & GitHub Releases run at full AVX2 speed on modern
+    // CPUs while remaining 100% compatible with baseline SSE2 CPUs.
+    static MINBIT_TARGET_AVX2 int32_t dot1_avx2_rt(const int16_t* w, const int16_t* x, size_t n) noexcept {
+        __m256i acc = _mm256_setzero_si256();
+        for (size_t i = 0; i < n; i += 16) {
+            __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + i));
+            __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(wv, xv));
+        }
+        __m128i lo = _mm256_castsi256_si128(acc);
+        __m128i hi = _mm256_extracti128_si256(acc, 1);
+        __m128i sum = _mm_add_epi32(lo, hi);
+        __m128i shuf = _mm_shuffle_epi32(sum, _MM_SHUFFLE(2, 3, 0, 1));
+        sum = _mm_add_epi32(sum, shuf);
+        shuf = _mm_shuffle_epi32(sum, _MM_SHUFFLE(1, 0, 3, 2));
+        sum = _mm_add_epi32(sum, shuf);
+        return _mm_cvtsi128_si32(sum);
+    }
+
+    static MINBIT_TARGET_AVX2 void upd1_avx2_rt(int16_t* w, const int16_t* x, size_t n, int16_t err2) noexcept {
+        const __m256i ev = _mm256_set1_epi16(err2);
+        const __m256i wmin = _mm256_set1_epi16(W_MIN);
+        const __m256i wmax = _mm256_set1_epi16(W_MAX);
+        for (size_t i = 0; i < n; i += 16) {
+            __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + i));
+            __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
+            __m256i nw = _mm256_adds_epi16(wv, _mm256_mulhrs_epi16(xv, ev));
+            nw = _mm256_min_epi16(_mm256_max_epi16(nw, wmin), wmax);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(w + i), nw);
+        }
+    }
+
+    static MINBIT_TARGET_AVX2 void dot4_avx2_rt(const int16_t* w0, const int16_t* w1,
+                                                const int16_t* w2, const int16_t* w3,
+                                                const int16_t* x, size_t n, int32_t out[4]) noexcept {
+        __m256i a0 = _mm256_setzero_si256();
+        __m256i a1 = _mm256_setzero_si256();
+        __m256i a2 = _mm256_setzero_si256();
+        __m256i a3 = _mm256_setzero_si256();
+        for (size_t i = 0; i < n; i += 16) {
+            __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
+            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + i)), xv));
+            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + i)), xv));
+            a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w2 + i)), xv));
+            a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w3 + i)), xv));
+        }
+        const __m256i accs[4] = {a0, a1, a2, a3};
+        for (int k = 0; k < 4; ++k) {
+            __m128i lo = _mm256_castsi256_si128(accs[k]);
+            __m128i hi = _mm256_extracti128_si256(accs[k], 1);
+            __m128i sum = _mm_add_epi32(lo, hi);
+            __m128i shuf = _mm_shuffle_epi32(sum, _MM_SHUFFLE(2, 3, 0, 1));
+            sum = _mm_add_epi32(sum, shuf);
+            shuf = _mm_shuffle_epi32(sum, _MM_SHUFFLE(1, 0, 3, 2));
+            sum = _mm_add_epi32(sum, shuf);
+            out[k] = _mm_cvtsi128_si32(sum);
+        }
+    }
+
+    static MINBIT_TARGET_AVX2 void upd4_avx2_rt(int16_t* w0, int16_t* w1,
+                                                int16_t* w2, int16_t* w3,
+                                                const int16_t* x, size_t n,
+                                                int16_t e0, int16_t e1, int16_t e2, int16_t e3) noexcept {
+        const __m256i ev0 = _mm256_set1_epi16(e0);
+        const __m256i ev1 = _mm256_set1_epi16(e1);
+        const __m256i ev2 = _mm256_set1_epi16(e2);
+        const __m256i ev3 = _mm256_set1_epi16(e3);
+        const __m256i wmin = _mm256_set1_epi16(W_MIN);
+        const __m256i wmax = _mm256_set1_epi16(W_MAX);
+        for (size_t i = 0; i < n; i += 16) {
+            const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
+            __m256i v0 = _mm256_adds_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + i)), _mm256_mulhrs_epi16(xv, ev0));
+            __m256i v1 = _mm256_adds_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + i)), _mm256_mulhrs_epi16(xv, ev1));
+            __m256i v2 = _mm256_adds_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w2 + i)), _mm256_mulhrs_epi16(xv, ev2));
+            __m256i v3 = _mm256_adds_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w3 + i)), _mm256_mulhrs_epi16(xv, ev3));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(w0 + i), _mm256_min_epi16(_mm256_max_epi16(v0, wmin), wmax));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(w1 + i), _mm256_min_epi16(_mm256_max_epi16(v1, wmin), wmax));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(w2 + i), _mm256_min_epi16(_mm256_max_epi16(v2, wmin), wmax));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(w3 + i), _mm256_min_epi16(_mm256_max_epi16(v3, wmin), wmax));
+        }
+    }
+
+    static MINBIT_TARGET_AVX2 void dot3_avx2_rt(const int16_t* w0, const int16_t* w1, const int16_t* w2,
+                                                const int16_t* x, size_t n, int32_t out[3]) noexcept {
+        __m256i a0 = _mm256_setzero_si256();
+        __m256i a1 = _mm256_setzero_si256();
+        __m256i a2 = _mm256_setzero_si256();
+        for (size_t i = 0; i < n; i += 16) {
+            __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
+            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + i)), xv));
+            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + i)), xv));
+            a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w2 + i)), xv));
+        }
+        const __m256i accs[3] = {a0, a1, a2};
+        for (int k = 0; k < 3; ++k) {
+            __m128i lo = _mm256_castsi256_si128(accs[k]);
+            __m128i hi = _mm256_extracti128_si256(accs[k], 1);
+            __m128i sum = _mm_add_epi32(lo, hi);
+            __m128i shuf = _mm_shuffle_epi32(sum, _MM_SHUFFLE(2, 3, 0, 1));
+            sum = _mm_add_epi32(sum, shuf);
+            shuf = _mm_shuffle_epi32(sum, _MM_SHUFFLE(1, 0, 3, 2));
+            sum = _mm_add_epi32(sum, shuf);
+            out[k] = _mm_cvtsi128_si32(sum);
+        }
+    }
+
+    static MINBIT_TARGET_AVX2 void upd3_avx2_rt(int16_t* w0, int16_t* w1, int16_t* w2,
+                                                const int16_t* x, size_t n,
+                                                int16_t e0, int16_t e1, int16_t e2) noexcept {
+        const __m256i ev0 = _mm256_set1_epi16(e0);
+        const __m256i ev1 = _mm256_set1_epi16(e1);
+        const __m256i ev2 = _mm256_set1_epi16(e2);
+        const __m256i wmin = _mm256_set1_epi16(W_MIN);
+        const __m256i wmax = _mm256_set1_epi16(W_MAX);
+        for (size_t i = 0; i < n; i += 16) {
+            const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
+            __m256i v0 = _mm256_adds_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + i)), _mm256_mulhrs_epi16(xv, ev0));
+            __m256i v1 = _mm256_adds_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + i)), _mm256_mulhrs_epi16(xv, ev1));
+            __m256i v2 = _mm256_adds_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w2 + i)), _mm256_mulhrs_epi16(xv, ev2));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(w0 + i), _mm256_min_epi16(_mm256_max_epi16(v0, wmin), wmax));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(w1 + i), _mm256_min_epi16(_mm256_max_epi16(v1, wmin), wmax));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(w2 + i), _mm256_min_epi16(_mm256_max_epi16(v2, wmin), wmax));
+        }
+    }
+
+    static MINBIT_TARGET_SSSE3 void upd1_ssse3_rt(int16_t* w, const int16_t* x, size_t n, int16_t err2) noexcept {
+        const __m128i ev = _mm_set1_epi16(err2);
+        const __m128i wmin = _mm_set1_epi16(W_MIN);
+        const __m128i wmax = _mm_set1_epi16(W_MAX);
+        for (size_t i = 0; i < n; i += 8) {
+            __m128i wv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i));
+            __m128i xv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i));
+            __m128i nw = _mm_adds_epi16(wv, _mm_mulhrs_epi16(xv, ev));
+            nw = _mm_min_epi16(_mm_max_epi16(nw, wmin), wmax);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(w + i), nw);
+        }
+    }
+
+    static MINBIT_TARGET_SSSE3 void upd4_ssse3_rt(int16_t* w0, int16_t* w1,
+                                                  int16_t* w2, int16_t* w3,
+                                                  const int16_t* x, size_t n,
+                                                  int16_t e0, int16_t e1, int16_t e2, int16_t e3) noexcept {
+        const __m128i ev0 = _mm_set1_epi16(e0);
+        const __m128i ev1 = _mm_set1_epi16(e1);
+        const __m128i ev2 = _mm_set1_epi16(e2);
+        const __m128i ev3 = _mm_set1_epi16(e3);
+        const __m128i wmin = _mm_set1_epi16(W_MIN);
+        const __m128i wmax = _mm_set1_epi16(W_MAX);
+        for (size_t i = 0; i < n; i += 8) {
+            const __m128i xv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i));
+            __m128i v0 = _mm_adds_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0 + i)), _mm_mulhrs_epi16(xv, ev0));
+            __m128i v1 = _mm_adds_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w1 + i)), _mm_mulhrs_epi16(xv, ev1));
+            __m128i v2 = _mm_adds_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w2 + i)), _mm_mulhrs_epi16(xv, ev2));
+            __m128i v3 = _mm_adds_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w3 + i)), _mm_mulhrs_epi16(xv, ev3));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(w0 + i), _mm_min_epi16(_mm_max_epi16(v0, wmin), wmax));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(w1 + i), _mm_min_epi16(_mm_max_epi16(v1, wmin), wmax));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(w2 + i), _mm_min_epi16(_mm_max_epi16(v2, wmin), wmax));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(w3 + i), _mm_min_epi16(_mm_max_epi16(v3, wmin), wmax));
+        }
+    }
+
+    static MINBIT_TARGET_SSSE3 void upd3_ssse3_rt(int16_t* w0, int16_t* w1, int16_t* w2,
+                                                  const int16_t* x, size_t n,
+                                                  int16_t e0, int16_t e1, int16_t e2) noexcept {
+        const __m128i ev0 = _mm_set1_epi16(e0);
+        const __m128i ev1 = _mm_set1_epi16(e1);
+        const __m128i ev2 = _mm_set1_epi16(e2);
+        const __m128i wmin = _mm_set1_epi16(W_MIN);
+        const __m128i wmax = _mm_set1_epi16(W_MAX);
+        for (size_t i = 0; i < n; i += 8) {
+            const __m128i xv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i));
+            __m128i v0 = _mm_adds_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0 + i)), _mm_mulhrs_epi16(xv, ev0));
+            __m128i v1 = _mm_adds_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w1 + i)), _mm_mulhrs_epi16(xv, ev1));
+            __m128i v2 = _mm_adds_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w2 + i)), _mm_mulhrs_epi16(xv, ev2));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(w0 + i), _mm_min_epi16(_mm_max_epi16(v0, wmin), wmax));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(w1 + i), _mm_min_epi16(_mm_max_epi16(v1, wmin), wmax));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(w2 + i), _mm_min_epi16(_mm_max_epi16(v2, wmin), wmax));
+        }
+    }
+
+    static int32_t dot1_sse2_rt(const int16_t* w, const int16_t* x, size_t n) noexcept {
+        __m128i acc = _mm_setzero_si128();
+        for (size_t i = 0; i < n; i += 8) {
+            __m128i wv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i));
+            __m128i xv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i));
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(wv, xv));
+        }
+        __m128i shuf = _mm_shuffle_epi32(acc, _MM_SHUFFLE(2, 3, 0, 1));
+        __m128i sums = _mm_add_epi32(acc, shuf);
+        shuf = _mm_shuffle_epi32(sums, _MM_SHUFFLE(1, 0, 3, 2));
+        sums = _mm_add_epi32(sums, shuf);
+        return _mm_cvtsi128_si32(sums);
+    }
+
+    static void dot4_sse2_rt(const int16_t* w0, const int16_t* w1,
+                             const int16_t* w2, const int16_t* w3,
+                             const int16_t* x, size_t n, int32_t out[4]) noexcept {
+        out[0] = dot1_sse2_rt(w0, x, n);
+        out[1] = dot1_sse2_rt(w1, x, n);
+        out[2] = dot1_sse2_rt(w2, x, n);
+        out[3] = dot1_sse2_rt(w3, x, n);
+    }
+
+    static void dot3_sse2_rt(const int16_t* w0, const int16_t* w1, const int16_t* w2,
+                             const int16_t* x, size_t n, int32_t out[3]) noexcept {
+        out[0] = dot1_sse2_rt(w0, x, n);
+        out[1] = dot1_sse2_rt(w1, x, n);
+        out[2] = dot1_sse2_rt(w2, x, n);
+    }
+
+    static void upd4_scalar_rt(int16_t* w0, int16_t* w1, int16_t* w2, int16_t* w3,
+                               const int16_t* x, size_t n,
+                               int16_t e0, int16_t e1, int16_t e2, int16_t e3) noexcept {
+        if (e0) train_weights_scalar(w0, x, n, e0);
+        if (e1) train_weights_scalar(w1, x, n, e1);
+        if (e2) train_weights_scalar(w2, x, n, e2);
+        if (e3) train_weights_scalar(w3, x, n, e3);
+    }
+
+    static void upd3_scalar_rt(int16_t* w0, int16_t* w1, int16_t* w2,
+                               const int16_t* x, size_t n,
+                               int16_t e0, int16_t e1, int16_t e2) noexcept {
+        if (e0) train_weights_scalar(w0, x, n, e0);
+        if (e1) train_weights_scalar(w1, x, n, e1);
+        if (e2) train_weights_scalar(w2, x, n, e2);
+    }
+
+    struct X86Dispatch {
+        int32_t (*dot1)(const int16_t*, const int16_t*, size_t) noexcept;
+        void (*upd1)(int16_t*, const int16_t*, size_t, int16_t) noexcept;
+        void (*dot4)(const int16_t*, const int16_t*, const int16_t*, const int16_t*, const int16_t*, size_t, int32_t[4]) noexcept;
+        void (*upd4)(int16_t*, int16_t*, int16_t*, int16_t*, const int16_t*, size_t, int16_t, int16_t, int16_t, int16_t) noexcept;
+        void (*dot3)(const int16_t*, const int16_t*, const int16_t*, const int16_t*, size_t, int32_t[3]) noexcept;
+        void (*upd3)(int16_t*, int16_t*, int16_t*, const int16_t*, size_t, int16_t, int16_t, int16_t) noexcept;
+    };
+
+    static const X86Dispatch& x86_dispatch() noexcept {
+        static const X86Dispatch tbl = []() noexcept -> X86Dispatch {
+            const X86SimdLevel lvl = runtime_x86_simd();
+            if (lvl == X86SimdLevel::AVX2) {
+                return {dot1_avx2_rt, upd1_avx2_rt, dot4_avx2_rt, upd4_avx2_rt, dot3_avx2_rt, upd3_avx2_rt};
+            }
+            if (lvl == X86SimdLevel::SSSE3) {
+                return {dot1_sse2_rt, upd1_ssse3_rt, dot4_sse2_rt, upd4_ssse3_rt, dot3_sse2_rt, upd3_ssse3_rt};
+            }
+            return {dot1_sse2_rt, train_weights_scalar, dot4_sse2_rt, upd4_scalar_rt, dot3_sse2_rt, upd3_scalar_rt};
+        }();
+        return tbl;
     }
 #endif
 

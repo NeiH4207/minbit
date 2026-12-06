@@ -9,8 +9,20 @@
 #if !defined(MINBIT_FORCE_SCALAR) && defined(__AVX2__)
 #include <immintrin.h>
 #define MINBIT_SIMD_AVX2 1
+#define MINBIT_X86_RUNTIME_DISPATCH 0
 #else
 #define MINBIT_SIMD_AVX2 0
+#if !defined(MINBIT_FORCE_SCALAR) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
+#endif
+#define MINBIT_X86_RUNTIME_DISPATCH 1
+#else
+#define MINBIT_X86_RUNTIME_DISPATCH 0
+#endif
 #endif
 
 #if !defined(MINBIT_FORCE_SCALAR) && !MINBIT_SIMD_AVX2 && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
@@ -25,6 +37,17 @@
 #else
 #define MINBIT_SIMD_SSE2 0
 #define MINBIT_SIMD_SSSE3 0
+#endif
+
+#if defined(_MSC_VER)
+#define MINBIT_TARGET_AVX2 __declspec(noinline)
+#define MINBIT_TARGET_SSSE3 __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define MINBIT_TARGET_AVX2 __attribute__((noinline, target("avx2")))
+#define MINBIT_TARGET_SSSE3 __attribute__((noinline, target("ssse3")))
+#else
+#define MINBIT_TARGET_AVX2
+#define MINBIT_TARGET_SSSE3
 #endif
 
 #if !defined(MINBIT_FORCE_SCALAR) && (defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64))
@@ -73,12 +96,73 @@ inline void prefetch_write(const void* ptr) noexcept {
 #endif
 }
 
+#if MINBIT_X86_RUNTIME_DISPATCH
+enum class X86SimdLevel : uint8_t {
+    SSE2 = 0,
+    SSSE3 = 1,
+    AVX2 = 2,
+};
+
+inline X86SimdLevel detect_x86_simd_level() noexcept {
+#if defined(_MSC_VER)
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 0);
+    const unsigned int max_leaf = static_cast<unsigned int>(regs[0]);
+    if (max_leaf < 1u) return X86SimdLevel::SSE2;
+    __cpuidex(regs, 1, 0);
+    const unsigned int ecx = static_cast<unsigned int>(regs[2]);
+    const bool has_ssse3 = (ecx & (1u << 9)) != 0u;
+    const bool has_osxsave = (ecx & (1u << 27)) != 0u;
+    const bool has_avx = (ecx & (1u << 28)) != 0u;
+    if (has_osxsave && has_avx && max_leaf >= 7u) {
+        const unsigned long long xcr0 = _xgetbv(0);
+        if ((xcr0 & 0x06ULL) == 0x06ULL) {
+            __cpuidex(regs, 7, 0);
+            const unsigned int ebx = static_cast<unsigned int>(regs[1]);
+            if ((ebx & (1u << 5)) != 0u) return X86SimdLevel::AVX2;
+        }
+    }
+    return has_ssse3 ? X86SimdLevel::SSSE3 : X86SimdLevel::SSE2;
+#elif defined(__GNUC__) || defined(__clang__)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    const unsigned int max_leaf = __get_cpuid_max(0, nullptr);
+    if (max_leaf < 1u) return X86SimdLevel::SSE2;
+    __cpuid_count(1, 0, eax, ebx, ecx, edx);
+    const bool has_ssse3 = (ecx & (1u << 9)) != 0u;
+    const bool has_osxsave = (ecx & (1u << 27)) != 0u;
+    const bool has_avx = (ecx & (1u << 28)) != 0u;
+    if (has_osxsave && has_avx && max_leaf >= 7u) {
+        uint32_t xlo = 0, xhi = 0;
+        __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+        if ((xlo & 0x06u) == 0x06u) {
+            __cpuid_count(7, 0, eax, ebx, ecx, edx);
+            if ((ebx & (1u << 5)) != 0u) return X86SimdLevel::AVX2;
+        }
+    }
+    return has_ssse3 ? X86SimdLevel::SSSE3 : X86SimdLevel::SSE2;
+#else
+    return X86SimdLevel::SSE2;
+#endif
+}
+
+inline X86SimdLevel runtime_x86_simd() noexcept {
+    static const X86SimdLevel lvl = detect_x86_simd_level();
+    return lvl;
+}
+#endif
+
 // Human-readable active SIMD backend name for CLI diagnostics.
-inline constexpr const char* active_simd_name() noexcept {
+inline const char* active_simd_name() noexcept {
 #if MINBIT_SIMD_AVX2
     return "x86-AVX2";
 #elif MINBIT_SIMD_NEON
     return "ARM64-NEON";
+#elif MINBIT_X86_RUNTIME_DISPATCH
+    switch (runtime_x86_simd()) {
+        case X86SimdLevel::AVX2:  return "x86-AVX2 (runtime)";
+        case X86SimdLevel::SSSE3: return "x86-SSSE3 (runtime)";
+        default:                  return "x86-SSE2";
+    }
 #elif MINBIT_SIMD_SSSE3
     return "x86-SSSE3";
 #elif MINBIT_SIMD_SSE2

@@ -2,6 +2,26 @@
 
 All notable changes to MinBit are documented in this file.
 
+## [3.2.0] - 2026-12-06
+
+### x86-64 Runtime CPUID SIMD Dispatch
+- Added zero-overhead **x86-64 runtime CPUID + XGETBV dispatch** (`AVX2` → `SSSE3` → `SSE2`) in `src/core/simd.hpp` and `src/core/mixer.hpp` for GCC, Clang, and MSVC.
+- Portable x86-64 PyPI wheels, GitHub Release binaries, and Homebrew builds (`-DMINBIT_NATIVE_OPT=OFF`) now automatically run at full **AVX2** speed on modern Intel/AMD CPUs while staying 100% compatible with older SSE2 CPUs and 100% bit-for-bit identical across all architectures.
+
+### System-RAM Safety Guard & Live CLI Progress / ETA
+- Added cross-platform physical RAM detection (`sysctlbyname` on macOS, `sysconf` on Linux, `GlobalMemoryStatusEx` on Windows) and automatic **60% physical RAM worker-thread capping** when using `-T0` (preventing accidental OOM with high-memory presets like `-3`/`-4` on smaller hosts).
+- Added explicit `--mem-mb <N>` CLI flag to cap total worker RAM budget across `c`, `d`, `t`, and `bench`.
+- Added thread-safe, 200ms-throttled **live progress & ETA** on `stderr` (automatically active on interactive TTYs, automatically disabled on pipes / `-q` / `--json`, overridable via `--progress` / `--no-progress`).
+
+### Pythonic Stdlib-Grade UX (`minbit.open()` & Console Script)
+- Added stdlib-style `minbit.open(filename, mode="rb"|"wb"|"xb"|"rt"|"wt"|"xt", ...)` supporting bounded-RAM streaming binary and text I/O, existing file-like objects, clean deadlock-free early close, and faithful error propagation (`MinBitCorruptError` / `MinBitLimitError`).
+- Exposed `[project.scripts]` `minbit` console script on `pip install minbit`, upgraded with `-0`..`-4` shorthand preset flags, `-q/--quiet`, and binary `stdin`/`stdout` (`-`) streaming pipe support.
+
+### CI & Documentation Improvements
+- Added a real `homebrew-formula-test` job on `macos-latest` in `.github/workflows/ci.yml` that taps the repo, builds `Formula/minbit.rb` from source (`--HEAD`), and executes `brew test minbit`.
+- Updated `README.md` benchmark tables with explicit thread-count annotations (`1T` vs `MT`/`12T`) and a balanced positioning note vs. LZ codecs and specialized research CM engines.
+- **100% Bitstream Compatible**: Levels `0..4` produce bit-for-bit identical `.mbit` v3 archives to `v3.0.0`/`v3.1.0`.
+
 ## [3.1.0] - 2026-12-06
 
 ### Preset `-4` (64 MiB Ultra / Archival Mode)

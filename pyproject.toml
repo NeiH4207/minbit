@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "minbit"
-version = "3.1.0"
+version = "3.2.0"
 description = "Cross-platform minimum-bit lossless compression library (Bitwise Context Mixing, format v3)"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -31,6 +31,9 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = []
+
+[project.scripts]
+minbit = "minbit.__main__:main"
 
 [project.urls]
 Homepage = "https://github.com/NeiH4207/minbit"

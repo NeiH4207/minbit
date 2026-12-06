@@ -180,7 +180,61 @@ void test_mixer_simd_equivalence() {
             assert(w_simd[i] == w_scalar[i]);
         }
     }
-    std::cout << "[PASS] LogisticMixer " << active_simd_name() << " == Scalar bit-exact (5000 iterations)\n";
+
+    // Also verify 4-bank and 3-bank fused SIMD/runtime-dispatch paths match independent predict/update
+    {
+        LogisticMixer a0(69, 4, 700, 4800, 128), a1(69, 4, 650, 4200, 64),
+                      a2(69, 4, 600, 3800, -32), a3(69, 4, 550, 3400, 256);
+        LogisticMixer b0(69, 4, 700, 4800, 128), b1(69, 4, 650, 4200, 64),
+                      b2(69, 4, 600, 3800, -32), b3(69, 4, 550, 3400, 256);
+        for (int iter = 0; iter < 1000; ++iter) {
+            for (size_t i = 0; i < 80; ++i) {
+                x[i] = (i < 69) ? static_cast<int16_t>((int(rng() % 6144)) - 3072) : 0;
+            }
+            const size_t c0 = rng() & 3u, c1 = rng() & 3u, c2 = rng() & 3u, c3 = rng() & 3u;
+            LogisticMixer::predict_4(a0, c0, a1, c1, a2, c2, a3, c3, x);
+            b0.predict(x, c0);
+            b1.predict(x, c1);
+            b2.predict(x, c2);
+            b3.predict(x, c3);
+            assert(a0.last_prob() == b0.last_prob() && a0.last_stretched() == b0.last_stretched());
+            assert(a1.last_prob() == b1.last_prob() && a1.last_stretched() == b1.last_stretched());
+            assert(a2.last_prob() == b2.last_prob() && a2.last_stretched() == b2.last_stretched());
+            assert(a3.last_prob() == b3.last_prob() && a3.last_stretched() == b3.last_stretched());
+
+            const int y = static_cast<int>(rng() & 1u);
+            LogisticMixer::update_4(a0, a1, a2, a3, x, y);
+            b0.update(x, y);
+            b1.update(x, y);
+            b2.update(x, y);
+            b3.update(x, y);
+        }
+
+        LogisticMixer c_a0(69, 4, 700, 4800, 100), c_a1(69, 4, 600, 4000, -50),
+                      c_a2(69, 4, 500, 3000, 200);
+        LogisticMixer c_b0(69, 4, 700, 4800, 100), c_b1(69, 4, 600, 4000, -50),
+                      c_b2(69, 4, 500, 3000, 200);
+        for (int iter = 0; iter < 1000; ++iter) {
+            for (size_t i = 0; i < 80; ++i) {
+                x[i] = (i < 69) ? static_cast<int16_t>((int(rng() % 6144)) - 3072) : 0;
+            }
+            const size_t k0 = rng() & 3u, k1 = rng() & 3u, k2 = rng() & 3u;
+            LogisticMixer::predict_3(c_a0, k0, c_a1, k1, c_a2, k2, x);
+            c_b0.predict(x, k0);
+            c_b1.predict(x, k1);
+            c_b2.predict(x, k2);
+            assert(c_a0.last_prob() == c_b0.last_prob());
+            assert(c_a1.last_prob() == c_b1.last_prob());
+            assert(c_a2.last_prob() == c_b2.last_prob());
+
+            const int y = static_cast<int>(rng() & 1u);
+            LogisticMixer::update_3(c_a0, c_a1, c_a2, x, y);
+            c_b0.update(x, y);
+            c_b1.update(x, y);
+            c_b2.update(x, y);
+        }
+    }
+    std::cout << "[PASS] LogisticMixer " << active_simd_name() << " == Scalar bit-exact (dot1/3/4 + upd1/3/4)\n";
 }
 
 void test_bcj_bijectivity() {
@@ -398,6 +452,72 @@ void test_security_hardening() {
     std::cout << "[PASS] Security hardening: anti-OOM, anti-zip-bomb, CRC-16, block-swap XXH64, MT corrupt unwinding\n";
 }
 
+void test_ram_guard_and_progress() {
+    const uint64_t ram = detect_system_ram_bytes();
+    assert(ram >= 64ULL * 1024ULL * 1024ULL);  // Any modern CI/dev host has >= 64 MiB RAM
+
+    // Explicit RAM cap scales thread count deterministically (L4 ~740 MiB/thread)
+    assert(MinBitCodec::resolve_safe_threads(8, 4, 800ULL * 1024ULL * 1024ULL) == 1u);
+    assert(MinBitCodec::resolve_safe_threads(8, 4, 1600ULL * 1024ULL * 1024ULL) == 2u);
+    assert(MinBitCodec::resolve_safe_threads(8, 4, 300ULL * 1024ULL * 1024ULL) == 1u);  // floor = 1
+    assert(MinBitCodec::resolve_safe_threads(1, 4, 100ULL * 1024ULL * 1024ULL) == 1u);
+
+    // Auto -T0 RAM guard respects 60% of physical RAM
+    const uint32_t auto_l4 = MinBitCodec::resolve_safe_threads(0, 4, 0);
+    const uint64_t budget60 = (ram / 100u) * 60u;
+    const uint32_t max_safe_l4 = static_cast<uint32_t>(
+        std::max<uint64_t>(1u, budget60 / MinBitCodec::estimated_ram_per_thread(4)));
+    assert(auto_l4 >= 1u && auto_l4 <= max_safe_l4);
+
+    // Progress callback fires and reaches exact input/output byte counts in both ST and MT
+    std::vector<uint8_t> payload(400000);
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<uint8_t>((i * 31 + (i >> 8)) & 0x7Fu);
+    }
+
+    for (int threads : {1, 4}) {
+        std::string raw_s(reinterpret_cast<const char*>(payload.data()), payload.size());
+        std::istringstream in(raw_s, std::ios::binary);
+        std::ostringstream out(std::ios::binary);
+        CompressOptions opt;
+        opt.level = 0;
+        opt.threads = threads;
+        opt.block_size = 65536;
+        opt.known_input_size = payload.size();
+
+        std::atomic<uint64_t> max_enc{0};
+        std::atomic<size_t> enc_calls{0};
+        opt.on_progress = [&](uint64_t done, uint64_t total_hint) {
+            assert(total_hint == payload.size());
+            ++enc_calls;
+            uint64_t prev = max_enc.load();
+            while (done > prev && !max_enc.compare_exchange_weak(prev, done)) {}
+        };
+        MinBitCodec::compress_stream(in, out, opt);
+        assert(enc_calls.load() >= 1u);
+        assert(max_enc.load() == payload.size());
+
+        std::istringstream cin(out.str(), std::ios::binary);
+        std::ostringstream dout(std::ios::binary);
+        DecompressOptions dopt;
+        dopt.threads = threads;
+        std::atomic<uint64_t> max_dec{0};
+        std::atomic<size_t> dec_calls{0};
+        dopt.on_progress = [&](uint64_t done, uint64_t) {
+            ++dec_calls;
+            uint64_t prev = max_dec.load();
+            while (done > prev && !max_dec.compare_exchange_weak(prev, done)) {}
+        };
+        MinBitCodec::decompress_stream(cin, dout, dopt);
+        assert(dec_calls.load() >= 1u);
+        assert(max_dec.load() == payload.size());
+        assert(dout.str() == raw_s);
+    }
+
+    std::cout << "[PASS] RAM safety guard (" << (ram / (1024ULL * 1024ULL))
+              << " MiB RAM, auto L4 T=" << auto_l4 << ") & ST/MT progress callbacks\n";
+}
+
 }  // namespace
 
 int main() {
@@ -409,6 +529,7 @@ int main() {
     test_bcj_bijectivity();
     test_streaming_and_determinism();
     test_security_hardening();
+    test_ram_guard_and_progress();
     std::cout << "ALL MINBIT UNIT & SECURITY TESTS PASSED!\n";
     return 0;
 }

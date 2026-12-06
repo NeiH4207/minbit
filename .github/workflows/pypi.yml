@@ -43,6 +43,7 @@ jobs:
         run: |
           python -m venv /tmp/sdist_venv
           /tmp/sdist_venv/bin/pip install dist/*.tar.gz
+          /tmp/sdist_venv/bin/minbit --version
           /tmp/sdist_venv/bin/python -m minbit --version
           (cd /tmp && /tmp/sdist_venv/bin/python -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -v)
       - uses: actions/upload-artifact@v4
@@ -70,6 +71,7 @@ jobs:
           rm -rf build/
           python -m venv /tmp/whl_venv
           /tmp/whl_venv/bin/pip install dist/*arm64.whl
+          /tmp/whl_venv/bin/minbit --version
           /tmp/whl_venv/bin/python -m minbit --version
           (cd /tmp && /tmp/whl_venv/bin/python -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -v)
       - uses: actions/upload-artifact@v4
@@ -112,6 +114,7 @@ jobs:
           LIB_PATH=$(/tmp/whl_venv/bin/python -c "import minbit; print(minbit.library_path())")
           echo "Bundled library: $LIB_PATH"
           ldd "$LIB_PATH"
+          /tmp/whl_venv/bin/minbit --version
           /tmp/whl_venv/bin/python -m minbit --version
           (cd /tmp && /tmp/whl_venv/bin/python -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -v)
       - uses: actions/upload-artifact@v4
@@ -143,6 +146,7 @@ jobs:
           Remove-Item -Recurse -Force build -ErrorAction SilentlyContinue
           python -m venv $env:TEMP\whl_venv
           & "$env:TEMP\whl_venv\Scripts\pip.exe" install (Get-ChildItem dist\*.whl).FullName
+          & "$env:TEMP\whl_venv\Scripts\minbit.exe" --version
           & "$env:TEMP\whl_venv\Scripts\python.exe" -m minbit --version
           Push-Location $env:TEMP
           & "$env:TEMP\whl_venv\Scripts\python.exe" -m unittest discover -s "$env:GITHUB_WORKSPACE\python\tests" -v

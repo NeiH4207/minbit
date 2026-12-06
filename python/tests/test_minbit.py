@@ -6,6 +6,7 @@ import concurrent.futures
 import io
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -63,7 +64,7 @@ class _FailingWriter:
 
 class TestMinBitPythonAPI(unittest.TestCase):
     def test_metadata(self) -> None:
-        self.assertEqual(minbit.version(), "3.1.0")
+        self.assertEqual(minbit.version(), "3.2.0")
         self.assertEqual(minbit.format_version(), 3)
         self.assertTrue(len(minbit.simd_backend()) > 0)
         self.assertTrue(os.path.isfile(minbit.library_path()))
@@ -233,6 +234,124 @@ class TestMinBitPythonAPI(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             results = list(ex.map(worker, range(16)))
         self.assertTrue(all(results))
+
+    def test_minbit_open_binary_text_and_edge_cases(self) -> None:
+        payload = (b"MinBit streaming file open() test line!\n" * 4500)  # ~180 KB -> multi-block
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "stream.mbit"
+
+            # 1. Binary write & chunked binary read
+            with minbit.open(p, "wb", level=0, threads=2, block_size=32768) as wf:
+                for off in range(0, len(payload), 1333):
+                    wf.write(payload[off : off + 1333])
+            self.assertEqual(minbit.verify_file(p).original_size, len(payload))
+
+            chunks = []
+            with minbit.open(p, "rb", threads=2) as rf:
+                while True:
+                    c = rf.read(4099)
+                    if not c:
+                        break
+                    chunks.append(c)
+            self.assertEqual(b"".join(chunks), payload)
+
+            # 2. Early close must exit promptly without deadlock or error
+            with minbit.open(p, "rb", threads=2) as rf:
+                head = rf.read(32)
+            self.assertEqual(head, payload[:32])
+
+            # 3. Exclusive creation ("xb") fails on existing file
+            with self.assertRaises(FileExistsError):
+                minbit.open(p, "xb")
+
+            # 4. UTF-8 text mode ("wt" / "rt") with Vietnamese Unicode & line iteration
+            lines = [f"Dòng #{i}: Nén không mất dữ liệu MinBit v3.2.0 🚀\n" for i in range(600)]
+            tp = Path(td) / "vi.txt.mbit"
+            with minbit.open(tp, "wt", level=0, threads=2, encoding="utf-8") as tf:
+                tf.writelines(lines)
+            with minbit.open(tp, "rt", threads=2, encoding="utf-8") as tf:
+                read_lines = list(tf)
+            self.assertEqual(read_lines, lines)
+
+            # 5. Wrapping an existing in-memory file object leaves it open on close()
+            mem = io.BytesIO()
+            with minbit.open(mem, "wb", level=0, threads=1) as wf:
+                wf.write(b"in-memory fileobj test!" * 200)
+            self.assertFalse(mem.closed)
+            mem.seek(0)
+            with minbit.open(mem, "rb", threads=1) as rf:
+                self.assertEqual(rf.read(), b"in-memory fileobj test!" * 200)
+            self.assertFalse(mem.closed)
+
+            # 6. Anti-zip-bomb limit & corrupt archive error propagation
+            with self.assertRaises(minbit.MinBitLimitError):
+                with minbit.open(p, "rb", max_output_bytes=1024) as rf:
+                    rf.read()
+
+            bad_p = Path(td) / "corrupt.mbit"
+            raw_arc = bytearray(p.read_bytes())
+            raw_arc[len(raw_arc) // 2] ^= 0xFF
+            bad_p.write_bytes(raw_arc)
+            with self.assertRaises(minbit.MinBitCorruptError):
+                with minbit.open(bad_p, "rb") as rf:
+                    rf.read()
+
+            # 7. Invalid arguments validated before touching disk
+            untouched = Path(td) / "should_not_exist.mbit"
+            with self.assertRaises(minbit.MinBitInvalidArgError):
+                minbit.open(untouched, "wb", level=9)
+            self.assertFalse(untouched.exists())
+            with self.assertRaises(ValueError):
+                minbit.open(p, "rb", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                minbit.open(p, "ab")
+
+    def test_python_cli_module_and_pipes(self) -> None:
+        env = os.environ.copy()
+        py_src = str(ROOT / "python")
+        env["PYTHONPATH"] = py_src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["MINBIT_LIB_PATH"] = minbit.library_path()
+
+        ver = subprocess.run(
+            [sys.executable, "-m", "minbit", "--version"],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+        self.assertIn("3.2.0", ver.stdout)
+
+        # Full binary stdin -> stdout pipe round-trip using -0 shorthand flag
+        raw = (b"Python CLI pipe streaming test payload 0123456789\n" * 2000)
+        enc = subprocess.run(
+            [sys.executable, "-m", "minbit", "c", "-0", "-T2", "--block-kb", "32", "-", "-"],
+            input=raw,
+            capture_output=True,
+            check=True,
+            env=env,
+        )
+        # Summary goes to stderr, stdout is pure binary .mbit stream
+        self.assertIn(b"Compressed", enc.stderr)
+        self.assertEqual(enc.stdout[:4], b"MBIT")
+
+        ver_pipe = subprocess.run(
+            [sys.executable, "-m", "minbit", "t", "-"],
+            input=enc.stdout,
+            capture_output=True,
+            check=True,
+            env=env,
+        )
+        self.assertIn(b"OK: -", ver_pipe.stdout)
+
+        dec = subprocess.run(
+            [sys.executable, "-m", "minbit", "d", "-q", "-", "-"],
+            input=enc.stdout,
+            capture_output=True,
+            check=True,
+            env=env,
+        )
+        self.assertEqual(dec.stderr, b"")
+        self.assertEqual(dec.stdout, raw)
 
 
 if __name__ == "__main__":

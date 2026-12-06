@@ -9,8 +9,20 @@
 #include <string>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #endif
 
 namespace minbit {
@@ -20,6 +32,44 @@ inline void setup_binary_stdio() noexcept {
 #if defined(_WIN32)
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
+#endif
+}
+
+// Return true if stderr is connected to an interactive terminal (for live progress bars).
+inline bool stderr_is_tty() noexcept {
+#if defined(_WIN32)
+    return _isatty(_fileno(stderr)) != 0;
+#else
+    return isatty(fileno(stderr)) != 0;
+#endif
+}
+
+// Detect installed physical RAM in bytes (0 if unavailable). Used to cap auto-threads (-T0)
+// so high-memory archival presets (e.g., -4 @ ~740 MiB/thread) never OOM smaller machines.
+inline uint64_t detect_system_ram_bytes() noexcept {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        return static_cast<uint64_t>(ms.ullTotalPhys);
+    }
+    return 0;
+#elif defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0) {
+        return mem;
+    }
+    return 0;
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_sz = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && page_sz > 0) {
+        return static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_sz);
+    }
+    return 0;
+#else
+    return 0;
 #endif
 }
 
