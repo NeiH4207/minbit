@@ -17,6 +17,7 @@ Across **all 5 international standard benchmarks** — **Silesia (211.94 MB)**, 
 ### Homebrew (macOS & Linux)
 ```bash
 brew tap NeiH4207/minbit https://github.com/NeiH4207/minbit.git
+# brew trust NeiH4207/minbit  # if prompted on Homebrew 7+
 brew install NeiH4207/minbit/minbit
 ```
 

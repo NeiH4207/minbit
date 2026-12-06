@@ -178,9 +178,11 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
+          brew --version
           ruby -c Formula/minbit.rb
           git checkout -B ci-brew-head
           brew tap neih4207/minbit "file://$GITHUB_WORKSPACE"
+          brew trust neih4207/minbit 2>/dev/null || true
           export TAP_FORMULA="$(brew --repository)/Library/Taps/neih4207/homebrew-minbit/Formula/minbit.rb"
           python3 -c '
           import os
