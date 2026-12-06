@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "codec/minbit_codec.hpp"
+#include "core/tar_stream.hpp"
 
 namespace {
 
@@ -347,7 +348,7 @@ uint8_t* alloc_copy(const std::vector<uint8_t>& v) noexcept {
 extern "C" {
 
 MINBIT_API const char* minbit_version_string(void) {
-    return "3.5.0";
+    return "4.0.0";
 }
 
 MINBIT_API uint32_t minbit_format_version(void) {
@@ -453,7 +454,7 @@ MINBIT_API minbit_status_t minbit_inspect_header(const void* data,
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->format_version = ver;
 
-    if (ver == minbit::MinBitCodec::VERSION) {
+    if (ver == minbit::MinBitCodec::VERSION_V3) {
         const uint16_t stored_crc = minbit::read_le16(p + 10);
         const uint16_t calc_crc = minbit::crc16_ccitt(p, 10);
         if (stored_crc != calc_crc) {
@@ -469,6 +470,37 @@ MINBIT_API minbit_status_t minbit_inspect_header(const void* data,
         const uint32_t max_blk = minbit::read_le32(p + 6);
         if (level > minbit::MinBitCodec::MAX_LEVEL || max_blk == 0u || max_blk > minbit::MinBitCodec::HARD_MAX_BLOCK_SIZE) {
             set_error("minbit_inspect_header: invalid v3 level or max_block_size");
+            return MINBIT_ERR_CORRUPT_DATA;
+        }
+        out_info->level = level;
+        out_info->max_block_size = max_blk;
+        out_info->original_size_hint = 0;
+        return MINBIT_OK;
+    }
+
+    if (ver == minbit::MinBitCodec::VERSION) {
+        if (size < minbit::MinBitCodec::HEADER_SIZE_V4) {
+            set_error("minbit_inspect_header: truncated v4 header");
+            return MINBIT_ERR_CORRUPT_DATA;
+        }
+        if (minbit::read_le16(p + 14) != minbit::crc16_ccitt(p, 14)) {
+            set_error("minbit_inspect_header: v4 header CRC-16 mismatch");
+            return MINBIT_ERR_CORRUPT_DATA;
+        }
+        const uint8_t flags = p[5];
+        if ((flags & 0xE0u) != 0u ||
+            ((flags & minbit::MinBitCodec::HEADER_FLAG_TAR_INDEX) != 0u &&
+             (flags & minbit::MinBitCodec::HEADER_FLAG_SEEK_TABLE) == 0u)) {
+            set_error("minbit_inspect_header: unsupported or invalid v4 header flags");
+            return MINBIT_ERR_CORRUPT_DATA;
+        }
+        const int level = static_cast<int>(flags & 0x07u);
+        const uint32_t max_blk = minbit::read_le32(p + 6);
+        const uint32_t max_coded = minbit::read_le32(p + 10);
+        if (level > minbit::MinBitCodec::MAX_LEVEL ||
+            max_blk == 0u || max_blk > minbit::MinBitCodec::HARD_MAX_BLOCK_SIZE ||
+            max_coded == 0u || max_coded > minbit::MinBitCodec::HARD_MAX_CODED_SIZE) {
+            set_error("minbit_inspect_header: invalid v4 level or block ceiling");
             return MINBIT_ERR_CORRUPT_DATA;
         }
         out_info->level = level;
@@ -508,9 +540,9 @@ MINBIT_API size_t minbit_compress_bound(size_t src_size, uint32_t block_size) {
             : static_cast<size_t>(
                   std::clamp<uint32_t>(block_size, MINBIT_MIN_BLOCK_SIZE, MINBIT_MAX_BLOCK_SIZE));
     const size_t num_blocks = (src_size == 0u) ? 0u : ((src_size - 1u) / eff_blk + 1u);
-    const size_t overhead = minbit::MinBitCodec::HEADER_SIZE_V3 +
+    const size_t overhead = minbit::MinBitCodec::HEADER_SIZE_V4 +
                             minbit::MinBitCodec::FOOTER_SIZE_V3 +
-                            num_blocks * minbit::MinBitCodec::BLOCK_HEADER_SIZE_V3 + 64u;
+                            num_blocks * minbit::MinBitCodec::MAX_BLOCK_HEADER_SIZE_V4 + 64u;
     if (src_size > std::numeric_limits<size_t>::max() - overhead) {
         return std::numeric_limits<size_t>::max();
     }
@@ -1131,6 +1163,147 @@ MINBIT_API minbit_status_t minbit_decompress_stream_cb_ex(minbit_read_fn read_fn
         return classify_exception(ex);
     } catch (...) {
         set_error("minbit_decompress_stream_cb_ex: unknown internal exception");
+        return MINBIT_ERR_INTERNAL;
+    }
+}
+
+MINBIT_API minbit_status_t minbit_compress_dir_file_ex(const char* src_dir,
+                                                       const char* dst_path,
+                                                       const minbit_compress_options_ex_t* opt,
+                                                       minbit_stats_t* out_stats) {
+    clear_error();
+    if (!src_dir || !dst_path) {
+        set_error("minbit_compress_dir_file_ex: NULL path argument");
+        return MINBIT_ERR_INVALID_ARG;
+    }
+    try {
+        minbit::CompressOptions copt;
+        std::shared_ptr<ProgressBridge> bridge;
+        if (!to_cpp_compress_opt_ex(opt, 0, copt, bridge)) {
+            return MINBIT_ERR_INVALID_ARG;
+        }
+        minbit::TarInputStreamBuf tar_buf(minbit::tar_detail::utf8_to_path(src_dir));
+        copt.known_input_size = tar_buf.total_bytes();
+        copt.emit_seek_table = true;
+        copt.tar_index = tar_buf.index_entries();
+        std::istream tar_in(&tar_buf);
+
+        std::ofstream fout(dst_path, std::ios::binary | std::ios::trunc);
+        if (!fout) {
+            set_error("minbit_compress_dir_file_ex: cannot open destination file");
+            return MINBIT_ERR_IO;
+        }
+
+        minbit::CompressStats st;
+        minbit::MinBitCodec::compress_stream(tar_in, fout, copt, &st);
+        fill_c_stats(out_stats, st);
+        return MINBIT_OK;
+    } catch (const std::bad_alloc&) {
+        set_error("minbit_compress_dir_file_ex: out of memory");
+        return MINBIT_ERR_OUT_OF_MEMORY;
+    } catch (const std::exception& ex) {
+        return classify_exception(ex);
+    } catch (...) {
+        set_error("minbit_compress_dir_file_ex: unknown internal exception");
+        return MINBIT_ERR_INTERNAL;
+    }
+}
+
+MINBIT_API minbit_status_t minbit_decompress_range_file(const char* src_path,
+                                                        uint64_t raw_offset,
+                                                        uint64_t raw_length,
+                                                        const char* dst_path,
+                                                        const minbit_decompress_options_ex_t* opt,
+                                                        uint32_t* out_blocks_decoded) {
+    clear_error();
+    if (out_blocks_decoded) *out_blocks_decoded = 0u;
+    if (!src_path || !dst_path) {
+        set_error("minbit_decompress_range_file: NULL path argument");
+        return MINBIT_ERR_INVALID_ARG;
+    }
+    try {
+        minbit::DecompressOptions dopt;
+        std::shared_ptr<ProgressBridge> bridge;
+        if (!to_cpp_decompress_opt_ex(opt, dopt, bridge)) {
+            return MINBIT_ERR_INVALID_ARG;
+        }
+        std::ifstream fin(src_path, std::ios::binary);
+        if (!fin) {
+            set_error("minbit_decompress_range_file: cannot open source archive");
+            return MINBIT_ERR_IO;
+        }
+        std::ofstream fout(dst_path, std::ios::binary | std::ios::trunc);
+        if (!fout) {
+            set_error("minbit_decompress_range_file: cannot open destination file");
+            return MINBIT_ERR_IO;
+        }
+
+        uint32_t blocks_dec = 0u;
+        minbit::MinBitCodec::decompress_range(fin, raw_offset, raw_length, fout, dopt, &blocks_dec);
+        if (out_blocks_decoded) *out_blocks_decoded = blocks_dec;
+        return MINBIT_OK;
+    } catch (const std::bad_alloc&) {
+        set_error("minbit_decompress_range_file: out of memory");
+        return MINBIT_ERR_OUT_OF_MEMORY;
+    } catch (const std::exception& ex) {
+        return classify_exception(ex);
+    } catch (...) {
+        set_error("minbit_decompress_range_file: unknown internal exception");
+        return MINBIT_ERR_INTERNAL;
+    }
+}
+
+MINBIT_API minbit_status_t minbit_decompress_range_alloc(const char* src_path,
+                                                         uint64_t raw_offset,
+                                                         uint64_t raw_length,
+                                                         uint8_t** out_buf,
+                                                         size_t* out_size,
+                                                         const minbit_decompress_options_ex_t* opt,
+                                                         uint32_t* out_blocks_decoded) {
+    clear_error();
+    if (out_blocks_decoded) *out_blocks_decoded = 0u;
+    if (!src_path || !out_buf || !out_size) {
+        set_error("minbit_decompress_range_alloc: NULL pointer argument");
+        return MINBIT_ERR_INVALID_ARG;
+    }
+    *out_buf = nullptr;
+    *out_size = 0;
+    try {
+        minbit::DecompressOptions dopt;
+        std::shared_ptr<ProgressBridge> bridge;
+        if (!to_cpp_decompress_opt_ex(opt, dopt, bridge)) {
+            return MINBIT_ERR_INVALID_ARG;
+        }
+        std::ifstream fin(src_path, std::ios::binary);
+        if (!fin) {
+            set_error("minbit_decompress_range_alloc: cannot open source archive");
+            return MINBIT_ERR_IO;
+        }
+        std::vector<uint8_t> vec;
+        if (raw_length > 0 && raw_length <= (64ULL * 1024ULL * 1024ULL)) {
+            vec.reserve(static_cast<size_t>(raw_length));
+        }
+        VecOutBuf obuf(vec);
+        std::ostream os(&obuf);
+
+        uint32_t blocks_dec = 0u;
+        minbit::MinBitCodec::decompress_range(fin, raw_offset, raw_length, os, dopt, &blocks_dec);
+        uint8_t* raw = alloc_copy(vec);
+        if (!raw) {
+            set_error("minbit_decompress_range_alloc: malloc failed");
+            return MINBIT_ERR_OUT_OF_MEMORY;
+        }
+        *out_buf = raw;
+        *out_size = vec.size();
+        if (out_blocks_decoded) *out_blocks_decoded = blocks_dec;
+        return MINBIT_OK;
+    } catch (const std::bad_alloc&) {
+        set_error("minbit_decompress_range_alloc: out of memory");
+        return MINBIT_ERR_OUT_OF_MEMORY;
+    } catch (const std::exception& ex) {
+        return classify_exception(ex);
+    } catch (...) {
+        set_error("minbit_decompress_range_alloc: unknown internal exception");
         return MINBIT_ERR_INTERNAL;
     }
 }

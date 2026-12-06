@@ -12,7 +12,7 @@ ifeq ($(UNAME_S),Darwin)
     RPATH_FLAG := -Wl,-rpath,@executable_path
 else
     SHLIB := build/libminbit.so
-    SHLIB_LDFLAGS := -shared -Wl,-soname,libminbit.so.3
+    SHLIB_LDFLAGS := -shared -Wl,-soname,libminbit.so.4
     RPATH_FLAG := -Wl,-rpath,'$$ORIGIN'
 endif
 

@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MinBit v4.0 — Bit-Exact WebAssembly Context-Mixing Compressor</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --surface: #121826;
+      --surface-2: #182135;
+      --border: #26324d;
+      --text: #e6edf7;
+      --muted: #93a4c3;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at top center, #131c33 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.5;
+    }
+    .wrap {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 32px 20px 64px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.85rem;
+      letter-spacing: -0.02em;
+      background: linear-gradient(135deg, #f8fafc 20%, var(--accent) 65%, var(--accent-2) 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .brand p {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 0.94rem;
+    }
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.ready { color: var(--green); border-color: rgba(52,211,153,0.35); }
+    .badge.simd { color: var(--accent); border-color: rgba(56,189,248,0.35); }
+    .dot {
+      width: 7px; height: 7px; border-radius: 50%;
+      background: currentColor;
+      box-shadow: 0 0 8px currentColor;
+    }
+    .card {
+      background: rgba(18, 24, 38, 0.88);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      margin-bottom: 18px;
+      backdrop-filter: blur(8px);
+    }
+    .dropzone {
+      border: 2px dashed #334569;
+      border-radius: 12px;
+      padding: 34px 20px;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.18s, background 0.18s;
+      background: rgba(24, 33, 53, 0.45);
+    }
+    .dropzone.dragover, .dropzone:hover {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.08);
+    }
+    .dropzone strong { display: block; font-size: 1.06rem; margin-bottom: 6px; }
+    .dropzone span { color: var(--muted); font-size: 0.87rem; }
+    .samples {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 14px;
+      align-items: center;
+    }
+    .samples-label { font-size: 0.82rem; color: var(--muted); margin-right: 4px; }
+    button {
+      font: inherit;
+      cursor: pointer;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 7px 13px;
+      font-size: 0.85rem;
+      font-weight: 500;
+      transition: transform 0.08s, border-color 0.15s, background 0.15s;
+    }
+    button:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: #1f2b44;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary {
+      background: linear-gradient(135deg, #0284c7, #4f46e5);
+      border-color: transparent;
+      color: #fff;
+      font-weight: 600;
+    }
+    button.primary:hover:not(:disabled) { filter: brightness(1.1); }
+    button.success {
+      background: rgba(52, 211, 153, 0.14);
+      border-color: rgba(52, 211, 153, 0.45);
+      color: var(--green);
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
+      margin-top: 16px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+    label.ctrl {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.87rem;
+      color: var(--muted);
+    }
+    select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font: inherit;
+    }
+    .status-line {
+      margin-top: 14px;
+      font-size: 0.88rem;
+      color: var(--accent);
+      min-height: 1.3em;
+    }
+    .status-line.err { color: var(--red); }
+    .results-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .metric {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .metric .k { font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    .metric .v { font-size: 1.25rem; font-weight: 700; margin-top: 2px; }
+    .metric .sub { font-size: 0.78rem; color: var(--muted); }
+    .bar-row { margin-bottom: 12px; }
+    .bar-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.85rem;
+      margin-bottom: 5px;
+    }
+    .bar-track {
+      height: 12px;
+      background: #0d1322;
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.35s ease;
+    }
+    .bar-orig { background: #475569; }
+    .bar-gzip { background: #f59e0b; }
+    .bar-mbit { background: linear-gradient(90deg, var(--accent), var(--green)); }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 16px;
+    }
+    .verify-box {
+      margin-top: 14px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.79rem;
+      background: rgba(52, 211, 153, 0.09);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      color: #a7f3d0;
+      word-break: break-all;
+    }
+    .hidden { display: none; }
+    footer {
+      margin-top: 28px;
+      text-align: center;
+      font-size: 0.83rem;
+      color: var(--muted);
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <h1>MinBit v4.0 Playground</h1>
+        <p>Bitwise Context Mixing + Zero-Dep Preflate &amp; WRT-lite — running 100% locally in WebAssembly</p>
+      </div>
+      <div class="badges">
+        <span id="statusBadge" class="badge"><span class="dot"></span> Loading WASM...</span>
+        <span id="simdBadge" class="badge simd">WASM-SIMD128</span>
+      </div>
+    </header>
+
+    <section class="card">
+      <div id="dropzone" class="dropzone" tabindex="0">
+        <strong>Drop any file here (or click to browse)</strong>
+        <span>Supports PNG, DOCX, PDF, ZIP, GZIP, BMP, WAV, TXT, JSON, or a .mbit archive (max 25 MiB). Zero data leaves your browser.</span>
+        <input id="fileInput" type="file" class="hidden" />
+      </div>
+
+      <div class="samples">
+        <span class="samples-label">Try live samples:</span>
+        <button id="btnSamplePng" disabled>PNG Image (Preflate)</button>
+        <button id="btnSampleText" disabled>English Prose (WRT-lite)</button>
+        <button id="btnSampleJson" disabled>JSON Telemetry</button>
+        <button id="btnSampleBmp" disabled>24-bit BMP (SubGreen)</button>
+      </div>
+
+      <div class="controls">
+        <label class="ctrl">
+          Preset
+          <select id="levelSelect">
+            <option value="0" selected>-0 Fast-CM (~16 MB RAM, fastest)</option>
+            <option value="1">-1 Balanced (~24 MB RAM)</option>
+            <option value="2">-2 High (~68 MB RAM, best ratio)</option>
+          </select>
+        </label>
+        <label class="ctrl">
+          <input id="autoTransformChk" type="checkbox" checked />
+          Auto v4 Transforms (Preflate / WRT-lite / Media)
+        </label>
+      </div>
+
+      <div id="statusLine" class="status-line">Initializing WebAssembly SIMD128 engine...</div>
+    </section>
+
+    <section id="resultCard" class="card hidden">
+      <div class="results-grid">
+        <div class="metric">
+          <div class="k">MinBit v4 Size</div>
+          <div id="mCompSize" class="v">-</div>
+          <div id="mRatio" class="sub">-</div>
+        </div>
+        <div class="metric">
+          <div class="k">vs Browser gzip</div>
+          <div id="mVsGzip" class="v">-</div>
+          <div id="mGzipSize" class="sub">-</div>
+        </div>
+        <div class="metric">
+          <div class="k">Active Transform</div>
+          <div id="mTransform" class="v" style="font-size:1.05rem;">-</div>
+          <div id="mBpb" class="sub">-</div>
+        </div>
+        <div class="metric">
+          <div class="k">WASM Speed</div>
+          <div id="mSpeed" class="v">-</div>
+          <div id="mTime" class="sub">-</div>
+        </div>
+      </div>
+
+      <div class="bar-row">
+        <div class="bar-meta"><span>Original</span><span id="barOrigTxt">-</span></div>
+        <div class="bar-track"><div class="bar-fill bar-orig" style="width:100%"></div></div>
+      </div>
+      <div class="bar-row" id="gzipBarRow">
+        <div class="bar-meta"><span>gzip (browser native)</span><span id="barGzipTxt">-</span></div>
+        <div class="bar-track"><div id="barGzipFill" class="bar-fill bar-gzip" style="width:0%"></div></div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-meta"><span>MinBit v4 (WASM-SIMD128)</span><span id="barMbitTxt">-</span></div>
+        <div class="bar-track"><div id="barMbitFill" class="bar-fill bar-mbit" style="width:0%"></div></div>
+      </div>
+
+      <div class="actions">
+        <button id="btnVerify" class="primary">Decompress &amp; Verify SHA-256</button>
+        <button id="btnDownload" class="success">Download .mbit</button>
+      </div>
+
+      <div id="verifyBox" class="verify-box hidden"></div>
+    </section>
+
+    <footer>
+      <a href="https://github.com/NeiH4207/minbit" target="_blank" rel="noopener">GitHub Repository</a>
+      &middot;
+      <a href="https://pypi.org/project/minbit/" target="_blank" rel="noopener">PyPI (<code>pip install minbit</code>)</a>
+      &middot;
+      Archives generated here are 100% bit-for-bit identical to native macOS, Linux, and Windows builds.
+    </footer>
+  </div>
+
+  <script type="module">
+    const MAX_FILE_BYTES = 25 * 1024 * 1024;
+    const worker = new Worker("./worker.js", { type: "module" });
+
+    const el = (id) => document.getElementById(id);
+    const statusBadge = el("statusBadge");
+    const simdBadge = el("simdBadge");
+    const statusLine = el("statusLine");
+    const dropzone = el("dropzone");
+    const fileInput = el("fileInput");
+    const levelSelect = el("levelSelect");
+    const autoTransformChk = el("autoTransformChk");
+    const resultCard = el("resultCard");
+    const verifyBox = el("verifyBox");
+    const btnVerify = el("btnVerify");
+    const btnDownload = el("btnDownload");
+    const sampleBtns = [el("btnSamplePng"), el("btnSampleText"), el("btnSampleJson"), el("btnSampleBmp")];
+
+    let wasmReady = false;
+    let busy = false;
+    let reqCounter = 0;
+    let currentState = null;
+
+    function fmtBytes(n) {
+      if (n < 1024) return `${n} B`;
+      if (n < 1048576) return `${(n / 1024).toFixed(2)} KiB`;
+      return `${(n / 1048576).toFixed(2)} MiB`;
+    }
+
+    function setBusy(v, msg = "") {
+      busy = v;
+      sampleBtns.forEach((b) => (b.disabled = v || !wasmReady));
+      btnVerify.disabled = v || !currentState?.compressed;
+      btnDownload.disabled = v || !currentState?.compressed;
+      if (msg) {
+        statusLine.className = "status-line";
+        statusLine.textContent = msg;
+      }
+    }
+
+    worker.onmessage = (ev) => {
+      const m = ev.data;
+      if (m.type === "ready") {
+        wasmReady = true;
+        statusBadge.className = "badge ready";
+        statusBadge.innerHTML = `<span class="dot"></span> MinBit v${m.version} Ready`;
+        simdBadge.textContent = m.simd;
+        setBusy(false, "Ready. Drop any file or click a sample above to benchmark MinBit v4 vs gzip.");
+        return;
+      }
+
+      if (m.type === "error") {
+        setBusy(false);
+        statusLine.className = "status-line err";
+        statusLine.textContent = `Error: ${m.message}`;
+        return;
+      }
+
+      if (m.type === "compressed") {
+        const compU8 = new Uint8Array(m.compressedBuffer);
+        currentState.compressed = compU8;
+        currentState.origSha256 = m.origSha256;
+        currentState.arcSha256 = m.arcSha256;
+
+        const pct = m.origSize > 0 ? (100 * m.compSize) / m.origSize : 0;
+        const bpb = m.origSize > 0 ? (8 * m.compSize) / m.origSize : 0;
+        const mbps = m.elapsedMs > 0 ? (m.origSize / 1048576) / (m.elapsedMs / 1000) : 0;
+
+        el("mCompSize").textContent = fmtBytes(m.compSize);
+        el("mRatio").textContent = `${pct.toFixed(2)}% of original`;
+        el("mTransform").textContent = m.transform;
+        el("mBpb").textContent = `${bpb.toFixed(3)} bits/byte`;
+        el("mSpeed").textContent = `${mbps.toFixed(2)} MB/s`;
+        el("mTime").textContent = `${m.elapsedMs.toFixed(1)} ms (${m.blocks} blk)`;
+
+        el("barOrigTxt").textContent = `${fmtBytes(m.origSize)} (100%)`;
+        el("barMbitTxt").textContent = `${fmtBytes(m.compSize)} (${pct.toFixed(1)}%)`;
+        el("barMbitFill").style.width = `${Math.min(100, Math.max(1.5, pct))}%`;
+
+        if (m.gzip) {
+          el("gzipBarRow").classList.remove("hidden");
+          const gzPct = m.origSize > 0 ? (100 * m.gzip.size) / m.origSize : 0;
+          const diffPct = m.gzip.size > 0 ? ((m.gzip.size - m.compSize) / m.gzip.size) * 100 : 0;
+          el("mVsGzip").textContent = diffPct >= 0 ? `-${diffPct.toFixed(1)}% smaller` : `+${(-diffPct).toFixed(1)}%`;
+          el("mVsGzip").style.color = diffPct >= 0 ? "var(--green)" : "var(--amber)";
+          el("mGzipSize").textContent = `gzip: ${fmtBytes(m.gzip.size)}`;
+          el("barGzipTxt").textContent = `${fmtBytes(m.gzip.size)} (${gzPct.toFixed(1)}%)`;
+          el("barGzipFill").style.width = `${Math.min(100, Math.max(1.5, gzPct))}%`;
+        } else {
+          el("gzipBarRow").classList.add("hidden");
+          el("mVsGzip").textContent = "N/A";
+          el("mGzipSize").textContent = "CompressionStream unavailable";
+        }
+
+        verifyBox.classList.add("hidden");
+        resultCard.classList.remove("hidden");
+        setBusy(false, `Compressed "${currentState.fileName}" -> ${fmtBytes(m.compSize)} (.mbit v4 SHA-256: ${m.arcSha256.slice(0, 16)}...)`);
+        return;
+      }
+
+      if (m.type === "decompressed") {
+        const restored = new Uint8Array(m.restoredBuffer);
+        if (currentState.mode === "decompress-file") {
+          const outName = currentState.fileName.toLowerCase().endsWith(".mbit")
+            ? currentState.fileName.slice(0, -5)
+            : `${currentState.fileName}.restored`;
+          triggerDownload(restored, outName);
+          setBusy(false, `Decompressed "${currentState.fileName}" -> ${fmtBytes(m.restoredSize)} in ${m.elapsedMs.toFixed(1)} ms (SHA-256: ${m.restoredSha256.slice(0, 16)}...)`);
+          return;
+        }
+        const ok = m.restoredSha256 === currentState.origSha256;
+        verifyBox.classList.remove("hidden");
+        verifyBox.style.borderColor = ok ? "rgba(52,211,153,0.45)" : "rgba(248,113,113,0.55)";
+        verifyBox.style.color = ok ? "#a7f3d0" : "#fecaca";
+        verifyBox.innerHTML =
+          `<strong>${ok ? "BIT-EXACT VERIFIED (SHA-256 MATCH)" : "MISMATCH!"}</strong> — ` +
+          `Restored ${fmtBytes(m.restoredSize)} in ${m.elapsedMs.toFixed(1)} ms<br/>` +
+          `Original SHA-256: ${currentState.origSha256}<br/>` +
+          `Restored SHA-256: ${m.restoredSha256}<br/>` +
+          `Archive  SHA-256: ${currentState.arcSha256}`;
+        setBusy(false, ok ? "Round-trip SHA-256 verification PASSED (100% bit-exact)!" : "Verification failed!");
+      }
+    };
+
+    worker.postMessage({ type: "init" });
+
+    function triggerDownload(u8, fileName) {
+      const blob = new Blob([u8], { type: "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    }
+
+    function processInputBytes(u8, fileName) {
+      if (!wasmReady || busy) return;
+      if (u8.byteLength > MAX_FILE_BYTES) {
+        statusLine.className = "status-line err";
+        statusLine.textContent = `File exceeds 25 MiB browser demo limit (${fmtBytes(u8.byteLength)}). Use the native CLI for multi-GB files!`;
+        return;
+      }
+      // Auto-detect .mbit magic -> decompress directly!
+      if (u8.byteLength >= 12 && u8[0] === 0x4d && u8[1] === 0x42 && u8[2] === 0x49 && u8[3] === 0x54) {
+        currentState = { mode: "decompress-file", fileName };
+        const copy = u8.slice();
+        setBusy(true, `Decompressing .mbit archive "${fileName}" in WebAssembly...`);
+        worker.postMessage(
+          { type: "decompress", id: ++reqCounter, buffer: copy.buffer, maxOutputBytes: 128 * 1024 * 1024 },
+          [copy.buffer]
+        );
+        return;
+      }
+      currentState = { mode: "compress", fileName, compressed: null };
+      const copy = u8.slice();
+      setBusy(true, `Compressing "${fileName}" (${fmtBytes(u8.byteLength)}) with MinBit v4 L${levelSelect.value} + gzip...`);
+      worker.postMessage(
+        {
+          type: "compress",
+          id: ++reqCounter,
+          buffer: copy.buffer,
+          level: Number(levelSelect.value),
+          autoTransform: autoTransformChk.checked,
+        },
+        [copy.buffer]
+      );
+    }
+
+    async function handleFile(file) {
+      if (!file) return;
+      const buf = await file.arrayBuffer();
+      processInputBytes(new Uint8Array(buf), file.name);
+    }
+
+    dropzone.addEventListener("click", () => fileInput.click());
+    dropzone.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); }
+    });
+    fileInput.addEventListener("change", () => {
+      if (fileInput.files?.[0]) handleFile(fileInput.files[0]);
+      fileInput.value = "";
+    });
+    dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
+    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      if (e.dataTransfer?.files?.[0]) handleFile(e.dataTransfer.files[0]);
+    });
+
+    btnVerify.addEventListener("click", () => {
+      if (!currentState?.compressed || busy) return;
+      const copy = currentState.compressed.slice();
+      setBusy(true, "Decompressing .mbit v4 archive & verifying SHA-256...");
+      worker.postMessage(
+        { type: "decompress", id: ++reqCounter, buffer: copy.buffer, maxOutputBytes: 128 * 1024 * 1024 },
+        [copy.buffer]
+      );
+    });
+
+    btnDownload.addEventListener("click", () => {
+      if (!currentState?.compressed) return;
+      triggerDownload(currentState.compressed, `${currentState.fileName}.mbit`);
+    });
+
+    // ---- Built-in Sample Generators (zero external assets!) ----
+    const crcTable = (() => {
+      const t = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        t[i] = c >>> 0;
+      }
+      return t;
+    })();
+    function crc32(u8) {
+      let c = 0xffffffff;
+      for (let i = 0; i < u8.length; i++) c = crcTable[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    }
+
+    async function makeSamplePng() {
+      const w = 192, h = 192;
+      const raw = new Uint8Array(h * (1 + w * 3));
+      const pixels = new Uint8Array(w * h * 3);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 3;
+          const wave = Math.sin(x * 0.06) * Math.cos(y * 0.06) * 40;
+          const g = Math.max(0, Math.min(255, Math.round(90 + (x * 0.55) + (y * 0.35) + wave)));
+          const r = Math.max(0, Math.min(255, Math.round(g + 28 + Math.sin((x + y) * 0.04) * 18)));
+          const b = Math.max(0, Math.min(255, Math.round(g - 24 + Math.cos((x - y) * 0.05) * 16)));
+          pixels[i] = r; pixels[i + 1] = g; pixels[i + 2] = b;
+        }
+      }
+      // Encode with PNG Sub filter (filter type 1)
+      let p = 0;
+      for (let y = 0; y < h; y++) {
+        raw[p++] = 1;
+        for (let x = 0; x < w * 3; x++) {
+          const cur = pixels[y * w * 3 + x];
+          const left = x >= 3 ? pixels[y * w * 3 + x - 3] : 0;
+          raw[p++] = (cur - left) & 0xff;
+        }
+      }
+      // Wrap raw scanlines in standard zlib stream via browser CompressionStream("deflate")
+      const cs = new CompressionStream("deflate");
+      const wr = cs.writable.getWriter();
+      const wp = wr.write(raw).then(() => wr.close());
+      const chunks = [];
+      let zlen = 0;
+      const rd = cs.readable.getReader();
+      while (true) {
+        const { value, done } = await rd.read();
+        if (done) break;
+        chunks.push(value);
+        zlen += value.byteLength;
+      }
+      await wp;
+      const zdata = new Uint8Array(zlen);
+      let zoff = 0;
+      for (const c of chunks) { zdata.set(c, zoff); zoff += c.byteLength; }
+
+      function pngChunk(typeStr, data) {
+        const out = new Uint8Array(12 + data.length);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(0, data.length, false);
+        for (let i = 0; i < 4; i++) out[4 + i] = typeStr.charCodeAt(i);
+        out.set(data, 8);
+        dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)), false);
+        return out;
+      }
+      const ihdr = new Uint8Array(13);
+      const idv = new DataView(ihdr.buffer);
+      idv.setUint32(0, w, false);
+      idv.setUint32(4, h, false);
+      ihdr[8] = 8; ihdr[9] = 2; // 8-bit RGB
+      const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const c1 = pngChunk("IHDR", ihdr);
+      const c2 = pngChunk("IDAT", zdata);
+      const c3 = pngChunk("IEND", new Uint8Array(0));
+      const png = new Uint8Array(sig.length + c1.length + c2.length + c3.length);
+      let off = 0;
+      for (const part of [sig, c1, c2, c3]) { png.set(part, off); off += part.length; }
+      return png;
+    }
+
+    function makeSampleText() {
+      const paras = [
+        "In the quiet autumn morning across London, Mr. Pickwick opened the leather notebook and studied how natural language distributes its most frequent words along a steep Zipf curve. ",
+        "Modern context mixing compressors combine hundreds of independent statistical models through online logistic regression, predicting each individual bit with extraordinary precision. ",
+        "With MinBit v4, a dynamic ASCII-safe Word Replacement Transform compresses common vocabulary into compact high-byte tokens without disturbing word boundaries or markup tags. ",
+        "Every single compressed archive remains 100% bit-for-bit identical across Apple Silicon NEON, x86-64 AVX2, SSE2, scalar C++20, and browser WebAssembly SIMD128!\n\n",
+      ];
+      let text = "";
+      for (let i = 0; i < 160; i++) {
+        text += `Chapter ${i + 1}. ` + paras[i % paras.length] + paras[(i + 1) % paras.length];
+      }
+      return new TextEncoder().encode(text);
+    }
+
+    function makeSampleJson() {
+      const regions = ["us-east-1", "us-west-2", "eu-central-1", "ap-southeast-1"];
+      const services = ["auth-gateway", "edge-cache", "billing-worker", "search-indexer"];
+      const rows = [];
+      for (let i = 0; i < 650; i++) {
+        rows.push({
+          event_id: `evt_${String(100000 + i)}`,
+          timestamp: `2026-12-07T00:${String(i % 60).padStart(2, "0")}:${String((i * 7) % 60).padStart(2, "0")}Z`,
+          service: services[i % services.length],
+          region: regions[(i >> 2) % regions.length],
+          status: i % 19 === 0 ? 503 : 200,
+          latency_ms: 8 + ((i * 13) % 75),
+          bytes_out: 1024 + ((i * 97) % 8192),
+          cache_hit: i % 3 !== 0,
+        });
+      }
+      return new TextEncoder().encode(JSON.stringify({ schema: "telemetry.v4", records: rows }, null, 2));
+    }
+
+    function makeSampleBmp() {
+      const w = 256, h = 256, rowBytes = w * 3;
+      const bmp = new Uint8Array(54 + rowBytes * h);
+      const dv = new DataView(bmp.buffer);
+      bmp[0] = 0x42; bmp[1] = 0x4d;
+      dv.setUint32(2, bmp.length, true);
+      dv.setUint32(10, 54, true);
+      dv.setUint32(14, 40, true);
+      dv.setInt32(18, w, true);
+      dv.setInt32(22, h, true);
+      dv.setUint16(26, 1, true);
+      dv.setUint16(28, 24, true);
+      dv.setUint32(34, rowBytes * h, true);
+      let p = 54;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const g = (Math.round(80 + x * 0.45 + y * 0.35 + Math.sin(x * 0.07) * 20)) & 0xff;
+          const b = (g - 18) & 0xff;
+          const r = (g + 22) & 0xff;
+          bmp[p++] = b; bmp[p++] = g; bmp[p++] = r;
+        }
+      }
+      return bmp;
+    }
+
+    el("btnSamplePng").addEventListener("click", async () => {
+      try {
+        const png = await makeSamplePng();
+        processInputBytes(png, "sample_gradient.png");
+      } catch (e) {
+        statusLine.className = "status-line err";
+        statusLine.textContent = `PNG sample requires CompressionStream("deflate"): ${e}`;
+      }
+    });
+    el("btnSampleText").addEventListener("click", () => processInputBytes(makeSampleText(), "english_prose.txt"));
+    el("btnSampleJson").addEventListener("click", () => processInputBytes(makeSampleJson(), "telemetry.json"));
+    el("btnSampleBmp").addEventListener("click", () => processInputBytes(makeSampleBmp(), "gradient_256.bmp"));
+  </script>
+</body>
+</html>

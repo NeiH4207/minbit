@@ -2,6 +2,35 @@
 
 All notable changes to MinBit are documented in this file.
 
+## [4.0.0] - 2026-12-07
+
+### `.mbit` v4 Bitstream Format (100% Backward-Compatible with v1/v2/v3)
+- Introduced the **`.mbit` v4** format (`FORMAT.md`): 16-byte stream header carrying `max_coded_size` (128 MiB anti-OOM ceiling), per-block chained bijective pre-transform descriptors (up to 4 chained transforms per block), and optional Seek Table + Embedded TAR Directory Index (`MBX4` 16-byte tail locator).
+- **100% Backward Compatible**: MinBit v4 decodes all legacy `.mbit` v1/v2/v3 archives seamlessly, and supports `--format 3` to emit `.mbit` v3 streams bit-for-bit identical to `v3.0.0`–`v3.5.0`.
+
+### Zero-Dependency Bit-Exact Preflate & Container Recompression (`PREFLATE_CONTAINER`)
+- Implemented a complete zero-dependency RFC 1951 bit-exact DEFLATE parser/re-encoder (`src/transforms/deflate_codec.hpp`), zlib-compatible LZ77/Huffman/RLE predictor with arithmetic residual stream (`src/transforms/preflate_engine.hpp`), and container scanner (`src/transforms/container_transform.hpp`) with a **mandatory Verify-Before-Commit (`memcmp`)** gate:
+  - **PNG**: multi-IDAT concatenation, zlib unwrap, 8-bit non-interlaced scanline unfilter (`None/Sub/Up/Average/Paeth`) + `SubGreen` RGB decorrelation, exact IDAT split & CRC reconstruction (**-55.0%** on real Chrome PNG screenshots vs v3!).
+  - **ZIP / DOCX / XLSX / PPTX / JAR / APK / WHL**: local file header + Data Descriptor (`flags & 0x08`) handling + solid lowercase-extension grouping (**-57.8%** on `.docx` vs v3!).
+  - **PDF `/FlateDecode` & GZIP / Zlib**: transparent DEFLATE unpacking + automatic `PREFLATE -> WRT_LITE` chaining (**-57.3%** on PDF, **-62.3%** on `gzip -9` vs v3!).
+  - **Silesia `mozilla` (51.22 MB, 2,310 ZIPs + 49 PNGs)**: drops from `11,698,763 B` to **`10,009,896 B` (`1.5634 bpb`, -1.69 MB / -14.4% vs v3, -2.03 MB vs `zpaq -m5`)** at `-3 -T0`, and reaches **`11,286,372 B`** at `-0 -T0` (beating `zpaq -m5` even at preset `-0`!).
+  - **Full Silesia (211.94 MB, `-0 -T0`)**: drops from `42,625,116 B` (`2.40 MB/s`) to **`41,461,796 B` (`1.565 bpb`, -1.16 MB)** while jumping to **`3.97 MB/s enc / 3.77 MB/s dec` (+65% faster enc / +79% faster dec)**!
+
+### Dynamic ASCII-Safe WRT-lite, Media & RISC-V Pre-Transforms
+- **`WRT_LITE`** (`src/transforms/wrt_transform.hpp`): dynamic per-block Zipf-tiered high-byte (`0x80..0xFF`) majority-case word transform with front-coded dictionary and `0x80..0xFC` trailing bytes preserving ASCII word/tag boundaries (`' '`, `'\n'`, `'<'`, `'>'`). Delivers **-45.9 KB on `dickens -3`** and **-89.5 KB on `webster -3`** while accelerating encoding & decoding by **1.4×–1.6×**!
+- **`COLOR_YCOCG` & `AUDIO_MIDSIDE`** (`src/transforms/media_transform.hpp`): zero-overhead in-place `SubGreen` RGB transform for 24/32-bit BMP & P6 PPM, and exact bijective modulo-$2^{16}$ Mid/Side lifting for 16-bit LE Stereo PCM WAV.
+- **`BCJ_RISCV`** (`src/transforms/bcj_transform.hpp`): bijective RISC-V `JAL` (`0x6F`) filter with ELF `e_machine=243` auto-detection.
+- Expanded `tests/fuzz_libfuzzer.cpp` to continuously fuzz `WrtTransform::inverse`, `ContainerTransform::inverse`, and `DeflateCodec::parse` under ASan+UBSan.
+
+### Seekable `.mbit` v4 Archives, Instant `<1 ms` `minbit ls` & Random-Access `minbit x`
+- Directory archives (`minbit my_folder/` and Python `minbit.compress_dir()`) now automatically embed the **v4 Seek Table + TAR Directory Index** with a tamper-evident 16-byte `MBX4` Tail Locator (while remaining 100% pipe-safe during streaming decode!).
+- Added CLI subcommands **`minbit ls [--json] <archive.tar.mbit>`** (< 1 ms directory listing with zero decompression) and **`minbit x <archive.tar.mbit> <member> [-o <dst>|-] [-C <dir>] [-f]`** (random-access single-file extraction decoding **only** overlapping blocks, with Zip-Slip sanitization & atomic writes), plus `--seekable` for single-file archives.
+- Added ABI-safe additive C11 APIs (`minbit_compress_dir_file_ex`, `minbit_decompress_range_file`, `minbit_decompress_range_alloc`) and Python APIs (`minbit.read_seek_index()`, `minbit.list_dir()`, `minbit.extract_member()`, `TarMember`, `SeekIndexInfo`) with 100% C++/Python CLI parity.
+
+### 6-Way Bit-Exact WebAssembly (`wasm32` + SIMD128) & Interactive GitHub Pages Demo
+- Added native **`WASM-SIMD128`** acceleration (`wasm_i32x4_dot_i16x8` + `wasm_i16x8_q15mulr_sat`) across all 8 `LogisticMixer` kernels (`src/core/simd.hpp`, `src/core/mixer.hpp`), verified bit-for-bit identical against macOS ARM64 NEON, Linux x86-64 AVX2/SSE2/Scalar, and Windows MSVC in CI (`wasm32-emscripten-simd128`).
+- Added Emscripten build & Node.js bit-exactness test (`web/wasm/`) and a zero-upload interactive browser playground (`docs/index.html`, `docs/worker.js`, `.github/workflows/pages.yml`) comparing browser-native `gzip` vs MinBit v4 with 1-click WebCrypto `SHA-256` verification.
+
 ## [3.5.0] - 2026-12-06
 
 ### Zero-Bitstream-Change Speed Engine (+10%–28% Faster Encoding & Decoding)

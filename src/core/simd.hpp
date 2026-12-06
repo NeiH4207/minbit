@@ -61,6 +61,13 @@
 #define MINBIT_SIMD_NEON 0
 #endif
 
+#if !defined(MINBIT_FORCE_SCALAR) && defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#define MINBIT_SIMD_WASM 1
+#else
+#define MINBIT_SIMD_WASM 0
+#endif
+
 #if defined(_MSC_VER)
 #if defined(_M_X64) || defined(_M_IX86)
 #include <xmmintrin.h>
@@ -157,6 +164,8 @@ inline const char* active_simd_name() noexcept {
     return "x86-AVX2";
 #elif MINBIT_SIMD_NEON
     return "ARM64-NEON";
+#elif MINBIT_SIMD_WASM
+    return "WASM-SIMD128";
 #elif MINBIT_X86_RUNTIME_DISPATCH
     switch (runtime_x86_simd()) {
         case X86SimdLevel::AVX2:  return "x86-AVX2 (runtime)";

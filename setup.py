@@ -133,7 +133,7 @@ def _compile_native_lib(dest_file: Path) -> None:
     else:
         if not portable:
             cmd.append("-march=native")
-        cmd.extend(["-shared", "-Wl,-soname,libminbit.so.3"])
+        cmd.extend(["-shared", "-Wl,-soname,libminbit.so.4"])
         if os.environ.get("MINBIT_STATIC_LIBSTDCPP", "1") != "0":
             cmd.extend(["-static-libstdc++", "-static-libgcc"])
         cmd.extend(["-o", str(dest_file)])

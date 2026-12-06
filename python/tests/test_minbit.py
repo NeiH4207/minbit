@@ -65,8 +65,8 @@ class _FailingWriter:
 
 class TestMinBitPythonAPI(unittest.TestCase):
     def test_metadata(self) -> None:
-        self.assertEqual(minbit.version(), "3.5.0")
-        self.assertEqual(minbit.format_version(), 3)
+        self.assertEqual(minbit.version(), "4.0.0")
+        self.assertEqual(minbit.format_version(), 4)
         self.assertTrue(len(minbit.simd_backend()) > 0)
         self.assertTrue(os.path.isfile(minbit.library_path()))
         self.assertGreater(minbit.compress_bound(1024), 1024)
@@ -87,7 +87,7 @@ class TestMinBitPythonAPI(unittest.TestCase):
             for lvl in (0, 2):
                 comp = minbit.compress(raw, level=lvl, threads=1)
                 hdr = minbit.inspect_header(comp)
-                self.assertEqual(hdr.format_version, 3)
+                self.assertEqual(hdr.format_version, 4)
                 self.assertEqual(hdr.level, lvl)
                 self.assertEqual(minbit.decompress(comp), raw)
 
@@ -323,7 +323,7 @@ class TestMinBitPythonAPI(unittest.TestCase):
             check=True,
             env=env,
         )
-        self.assertIn("3.5.0", ver.stdout)
+        self.assertIn("4.0.0", ver.stdout)
 
         # Full binary stdin -> stdout pipe round-trip using -0 shorthand flag
         raw = (b"Python CLI pipe streaming test payload 0123456789\n" * 2000)
@@ -605,6 +605,94 @@ class TestMinBitPythonAPI(unittest.TestCase):
             with self.assertRaises(minbit.MinBitCorruptError):
                 minbit.decompress(bomb, threads=1)
             self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_v4_seekable_ls_and_partial_extract(self) -> None:
+        env = os.environ.copy()
+        py_src = str(ROOT / "python")
+        env["PYTHONPATH"] = py_src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["MINBIT_LIB_PATH"] = minbit.library_path()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "myproj"
+            (proj / "docs").mkdir(parents=True)
+            (proj / "code").mkdir(parents=True)
+            a_bytes = (b"Alpha prose paragraph for MinBit v4 seekable TAR index!\n" * 1200)
+            b_bytes = (b"int main() { return 42; }\n" * 2000)
+            c_bytes = b"Single quick readme extracted via random access!\n"
+            (proj / "docs" / "alpha.txt").write_bytes(a_bytes)
+            (proj / "code" / "main.c").write_bytes(b_bytes)
+            (proj / "README.md").write_bytes(c_bytes)
+            (proj / "zero.bin").write_bytes(b"")
+
+            arc_py = root / "myproj_py.tar.mbit"
+            st = minbit.compress_dir(proj, arc_py, level=0, threads=2, block_size=32768)
+            self.assertGreaterEqual(st.num_blocks, 3)
+
+            # Bit-for-bit parity with C++ CLI directory compression!
+            if CLI_BIN.is_file():
+                arc_cpp = root / "myproj_cpp.tar.mbit"
+                subprocess.run(
+                    [str(CLI_BIN), "c", "-0", "-T2", "--block-kb", "32", "-q", str(proj), str(arc_cpp)],
+                    check=True,
+                )
+                self.assertEqual(arc_py.read_bytes(), arc_cpp.read_bytes())
+
+            # Instant < 1 ms Python list_dir() & read_seek_index()
+            idx = minbit.read_seek_index(arc_py)
+            self.assertTrue(idx.has_tar_index)
+            self.assertEqual(idx.num_blocks, st.num_blocks)
+            members = minbit.list_dir(arc_py)
+            paths = {m.path for m in members}
+            self.assertIn("myproj/README.md", paths)
+            self.assertIn("myproj/docs/alpha.txt", paths)
+            self.assertIn("myproj/code/main.c", paths)
+            self.assertIn("myproj/zero.bin", paths)
+
+            # Random-access in-memory extract_member() (both full path and unique relative path)
+            self.assertEqual(minbit.extract_member(arc_py, "myproj/README.md"), c_bytes)
+            self.assertEqual(minbit.extract_member(arc_py, "docs/alpha.txt"), a_bytes)
+            self.assertEqual(minbit.extract_member(arc_py, "myproj/code/main.c"), b_bytes)
+            self.assertEqual(minbit.extract_member(arc_py, "myproj/zero.bin"), b"")
+
+            # Random-access extract_member() to file + overwrite guard
+            out_readme = root / "extracted_readme.md"
+            p_res = minbit.extract_member(arc_py, "myproj/README.md", dst_path=out_readme)
+            self.assertEqual(p_res, out_readme)
+            self.assertEqual(out_readme.read_bytes(), c_bytes)
+            with self.assertRaises(FileExistsError):
+                minbit.extract_member(arc_py, "myproj/README.md", dst_path=out_readme)
+
+            # CLI `ls --json` and `x` parity between Python CLI and C++ CLI
+            ls_py = subprocess.run(
+                [sys.executable, "-m", "minbit", "ls", "--json", str(arc_py)],
+                capture_output=True, text=True, check=True, env=env,
+            )
+            j_py = json.loads(ls_py.stdout)
+            self.assertTrue(j_py["has_tar_index"])
+            self.assertEqual(j_py["blocks"], st.num_blocks)
+
+            x_py_out = root / "x_py.txt"
+            subprocess.run(
+                [sys.executable, "-m", "minbit", "x", "-q", str(arc_py), "docs/alpha.txt", "-o", str(x_py_out)],
+                check=True, env=env,
+            )
+            self.assertEqual(x_py_out.read_bytes(), a_bytes)
+
+            if CLI_BIN.is_file():
+                ls_cpp = subprocess.run(
+                    [str(CLI_BIN), "ls", "--json", str(arc_py)],
+                    capture_output=True, text=True, check=True,
+                )
+                j_cpp = json.loads(ls_cpp.stdout)
+                self.assertEqual(j_cpp["entries"], j_py["entries"])
+
+                x_cpp_out = root / "x_cpp.txt"
+                subprocess.run(
+                    [str(CLI_BIN), "x", "-q", str(arc_py), "code/main.c", "-o", str(x_cpp_out)],
+                    check=True,
+                )
+                self.assertEqual(x_cpp_out.read_bytes(), b_bytes)
 
 
 if __name__ == "__main__":

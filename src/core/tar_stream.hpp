@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "stream_io.hpp"
+
 #if !defined(_WIN32)
 #include <cerrno>
 #include <fcntl.h>
@@ -425,15 +427,37 @@ public:
         for (auto& f : files) entries_.push_back(std::move(f));
         for (auto& l : links) entries_.push_back(std::move(l));
 
-        total_bytes_ = 1024ULL;  // two 512-byte zero EOF blocks
+        uint64_t cursor = 0;
+        index_entries_.clear();
+        index_entries_.reserve(entries_.size());
         for (const auto& e : entries_) {
-            total_bytes_ += compute_entry_tar_bytes(e);
+            uint64_t hdr_bytes = 512ULL;  // USTAR header
+            const std::string pax = build_pax_payload(e);
+            if (!pax.empty()) {
+                hdr_bytes += 512ULL + ((pax.size() + 511ULL) & ~511ULL);
+            }
+            TarIndexEntry ie;
+            ie.typeflag = static_cast<uint8_t>(e.typeflag);
+            ie.mode = e.mode;
+            ie.data_raw_offset = (e.typeflag == '0') ? (cursor + hdr_bytes) : cursor;
+            ie.file_size = (e.typeflag == '0') ? e.size : 0ULL;
+            ie.path = e.archive_path;
+            ie.link_target = (e.typeflag == '2') ? e.link_target : std::string{};
+            index_entries_.push_back(std::move(ie));
+
+            uint64_t entry_total = hdr_bytes;
+            if (e.typeflag == '0' && e.size > 0) {
+                entry_total += (e.size + 511ULL) & ~511ULL;
+            }
+            cursor += entry_total;
         }
+        total_bytes_ = cursor + 1024ULL;  // two 512-byte zero EOF blocks
         setg(out_buf_.data(), out_buf_.data(), out_buf_.data());
     }
 
     uint64_t total_bytes() const noexcept { return total_bytes_; }
     size_t entry_count() const noexcept { return entries_.size(); }
+    const std::vector<TarIndexEntry>& index_entries() const noexcept { return index_entries_; }
 
 protected:
     int_type underflow() override {
@@ -459,18 +483,6 @@ private:
             pax += tar_detail::pax_record("size", std::to_string(e.size));
         }
         return pax;
-    }
-
-    static uint64_t compute_entry_tar_bytes(const Entry& e) {
-        uint64_t bytes = 512ULL;  // USTAR header
-        const std::string pax = build_pax_payload(e);
-        if (!pax.empty()) {
-            bytes += 512ULL + ((pax.size() + 511ULL) & ~511ULL);
-        }
-        if (e.typeflag == '0' && e.size > 0) {
-            bytes += (e.size + 511ULL) & ~511ULL;
-        }
-        return bytes;
     }
 
     void stage_entry_headers(const Entry& e) {
@@ -558,6 +570,7 @@ private:
     }
 
     std::vector<Entry> entries_;
+    std::vector<TarIndexEntry> index_entries_;
     size_t entry_idx_ = 0;
     uint64_t total_bytes_ = 0;
     std::vector<uint8_t> hdr_queue_;

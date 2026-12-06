@@ -91,7 +91,7 @@ jobs:
           cat > consumer_test/CMakeLists.txt << 'EOF'
           cmake_minimum_required(VERSION 3.16)
           project(minbit_consumer LANGUAGES C)
-          find_package(minbit 3.5 CONFIG REQUIRED)
+          find_package(minbit 4.0 CONFIG REQUIRED)
           add_executable(consumer main.c)
           target_link_libraries(consumer PRIVATE minbit::minbit)
           EOF
@@ -101,7 +101,7 @@ jobs:
           #include <string.h>
           #include "minbit.h"
           int main(void) {
-              assert(strcmp(minbit_version_string(), "3.5.0") == 0);
+              assert(strcmp(minbit_version_string(), "4.0.0") == 0);
               assert(minbit_system_ram_bytes() > 0);
               const char *msg = "find_package(minbit) consumer OK!";
               uint8_t *c = NULL, *d = NULL;
@@ -215,6 +215,34 @@ jobs:
           python3 tests/verify_cross_os.py compare \
             --bin build/minbit \
             --artifacts-root all_cross_artifacts
+
+  wasm32-emscripten-simd128:
+    name: wasm32-emscripten-simd128 (WASM == Native Bit-Exactness)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+
+      - name: Build Native Linux Verifier Binary
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target minbit --parallel
+
+      - name: Build MinBit v4 WebAssembly (wasm32 + SIMD128)
+        run: bash web/wasm/build_wasm.sh build/wasm
+
+      - name: Verify WASM-SIMD128 Round-Trip, Exception Handling & Native Bit-Exact Parity
+        run: node web/wasm/test_wasm_parity.mjs build/wasm/minbit.mjs --native-bin build/minbit
 
   homebrew-formula-test:
     name: Homebrew Formula Build, Install & Test (macOS)

@@ -15,6 +15,8 @@
 
 #include "minbit.h"
 #include "core/tar_stream.hpp"
+#include "transforms/container_transform.hpp"
+#include "transforms/wrt_transform.hpp"
 
 namespace {
 
@@ -71,7 +73,20 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         minbit_free(restored);
     }
 
-    // 3. Fuzz streaming POSIX USTAR/PAX TAR extractor on >=512B inputs
+    // 3. Fuzz v4 WRT-lite & Preflate RFC1951 / Container decoders directly under ASan + UBSan
+    {
+        std::vector<uint8_t> tmp_out;
+        try {
+            minbit::WrtTransform::inverse(data, size, 64u * 1024u, tmp_out);
+        } catch (...) {}
+        try {
+            minbit::ContainerTransform::inverse(data, size, 64u * 1024u, tmp_out);
+        } catch (...) {}
+        minbit::ParsedDeflate pd;
+        (void)minbit::DeflateCodec::parse(data, size, 64u * 1024u, pd);
+    }
+
+    // 4. Fuzz streaming POSIX USTAR/PAX TAR extractor on >=512B inputs
     const bool looks_like_tar =
         (size >= 512u) &&
         ((std::memcmp(data + 257, "ustar", 5) == 0) || ((data[0] & 0x0Fu) == 0x0Fu));

@@ -2,13 +2,16 @@
 
 [![CI](https://github.com/NeiH4207/minbit/actions/workflows/ci.yml/badge.svg)](https://github.com/NeiH4207/minbit/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/minbit.svg)](https://pypi.org/project/minbit/)
+[![Live WASM Demo](https://img.shields.io/badge/Live%20Demo-WebAssembly%20SIMD128-38bdf8.svg)](https://neih4207.github.io/minbit/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Standard: C++20 / C11](https://img.shields.io/badge/Standard-C%2B%2B20%20%7C%20C11-informational.svg)](include/minbit.h)
-[![Format: .mbit v3](https://img.shields.io/badge/Format-.mbit%20v3-brightgreen.svg)](FORMAT.md)
+[![Format: .mbit v4](https://img.shields.io/badge/Format-.mbit%20v4-brightgreen.svg)](FORMAT.md)
 
-**MinBit** is a zero-dependency, cross-platform (**macOS**, **Linux**, **Windows**) C++20/C11/Python lossless compression engine based on **Bitwise Context Mixing** with adaptive 16-bit/2D spatial modeling, structural markup/lexical modeling, and bit-exact cross-architecture SIMD acceleration.
+**MinBit** is a zero-dependency, cross-platform (**macOS**, **Linux**, **Windows**, and **WebAssembly**) C++20/C11/Python lossless compression engine based on **Bitwise Context Mixing**, **zero-dependency bit-exact Preflate** (PNG, ZIP, DOCX, XLSX, PDF, GZIP), **ASCII-safe dynamic WRT-lite**, **seekable TAR archives (`minbit ls` / `minbit x`)**, and **6-way bit-exact SIMD acceleration**.
 
-Across **all 5 international standard benchmarks** — **Silesia (211.94 MB)**, **Canterbury (2.81 MB)**, **Calgary (3.25 MB)**, **`enwik8_10m` (10 MB)**, and **full `enwik8` (100 MB)** — MinBit beats every standard industry compressor (`gzip -9`, `bzip2 -9`, `zstd --ultra -22`, `brotli -11`, `xz -9e`, `7z-PPMd`) on **100% of files**, and achieves **#1 overall** ahead of **`zpaq -m5`** on all 5 benchmarks!
+> **Try MinBit v4.0 directly in your browser (100% local WebAssembly SIMD128, zero uploads)**: **[neih4207.github.io/minbit](https://neih4207.github.io/minbit/)**
+
+Across **all 5 international standard benchmarks** — **Silesia (211.94 MB)**, **Canterbury (2.81 MB)**, **Calgary (3.25 MB)**, **`enwik8_10m` (10 MB)**, and **full `enwik8` (100 MB)** — MinBit beats every standard industry compressor (`gzip -9`, `bzip2 -9`, `zstd --ultra -22`, `brotli -11`, `xz -9e`, `7z-PPMd`) on **100% of files**, and achieves **#1 overall** ahead of **`zpaq -m5`** on all 5 benchmarks — while **MinBit v4.0** additionally crushes already-compressed **PNG, DOCX, PDF, ZIP, and GZIP** files by **-55% to -62%** with 100% SHA-256 bit-exact reconstruction!
 
 ---
 
@@ -35,21 +38,23 @@ Download CLI + `libminbit` + `include/minbit.h` directly from [GitHub Releases](
 
 ## Key Features
 
-- **100% Bit-Exact Cross-Platform Archives & Runtime SIMD Dispatch**: An archive compressed on **Windows (x86-64)**, **Linux (GCC/Clang x86-64/ARM64)**, or **macOS (Apple Silicon ARM64 NEON / Intel)** is guaranteed **bit-for-bit identical** and cross-decodable everywhere:
-  - Unified SIMD [`LogisticMixer`](src/core/mixer.hpp) (`AVX2 _mm256_mulhrs_epi16` == `ARM64 NEON vqrdmulhq_s16` == `SSSE3 _mm_mulhrs_epi16` == scalar `(x * err2 + 16384) >> 15`), with **automatic x86-64 CPUID runtime dispatch** (`AVX2` → `SSSE3` → `SSE2`) in portable binaries and PyPI wheels.
-  - Self-contained IEEE-754 deterministic `det_exp` / `det_log` / `det_round` in [`src/core/simd.hpp`](src/core/simd.hpp) (no OS `libm` ULP divergence).
-- **Streaming Chunked Format (`.mbit` v3), Container-Aware RAM Safety & Security Hardening** ([`src/codec/minbit_codec.hpp`](src/codec/minbit_codec.hpp)):
-  - Bounded-RAM pipelined multi-threaded compression & decompression for arbitrarily large files and Unix/Windows `stdin`/`stdout` pipes (`-` path), with **Linux cgroup v2/v1 container RAM detection**, in-flight buffer memory accounting, automatic 60% RAM thread capping on `-T0`, explicit `--mem-mb <N>`, and live `stderr` progress/ETA on interactive terminals.
-  - Header **CRC-16/CCITT**, per-block **IEEE CRC-32**, whole-stream **XXH64** + exact length/block-count footer, hard 64 MiB anti-OOM ceiling, configurable `--max-out-mb` anti-zip-bomb guard, **anti-CPU-bomb EOF-overrun abort**, **atomic temp-file → rename output writes**, kernel-level **`O_NOFOLLOW` TAR extraction** with anti-inode-bomb (`--max-entries`) & anti-depth-bomb limits, and **SLSA Build Provenance** on GitHub Releases.
-  - Strict bijective per-block ARM64 (`BL`+`ADRP`) and x86 (`E8`/`E9`) BCJ filters ([`src/transforms/bcj_transform.hpp`](src/transforms/bcj_transform.hpp)) + automatic incompressible `RAW` fallback.
-- **Multi-Modal Adaptive Modeling**:
-  - 24-context 64-byte cache-aligned `ContextMap` + zero-collision L2 `DirectSparseModel` + `IndirectModel` + 4-way multi-hash-chain `MatchModel` (3B/5B/8B/12B + shadow resync).
-  - Lexical UTF-8 `WordModel` with unfragmented word/bigram/trigram/skip-bigram, `PrevLine` column alignment, and `<tag>`/bracket nesting ([`src/models/word_model.hpp`](src/models/word_model.hpp)).
-  - Out-of-sample cross-validated modular AMDF row/pixel stride discovery (`sx ∈ {1,2,3,4}`), 6-tap fixed-point 2D NLMS Wiener filter, and **16-bit carry-aware MSB/LSB prediction** for 16-bit medical imagery & PCM audio ([`src/models/record_model.hpp`](src/models/record_model.hpp), [`src/models/linear_model.hpp`](src/models/linear_model.hpp)).
-- **Pareto Preset Spectrum (`-0` .. `-4`)**:
-  - `-0` (`FastPredictor`, ~16 MB RAM/thread): matches `zstd -22` / `xz -9e` multi-core compression speed while producing **12%–30% smaller** files.
-  - `-2` (~68 MB RAM/thread) & `-3` (~224 MB RAM/thread): high-ratio general archival surpassing `zpaq -m5` on Silesia, Canterbury, Calgary, and `enwik8_10m`.
-  - `-4` (Ultra 64 MiB, ~740 MB RAM/thread): 512 MiB `ContextMap` + 64 MiB sliding window surpassing `zpaq -m5` on **full 100 MB `enwik8`** (`1.5662 bpb`) and `silesia/webster` (`1.0923 bpb`).
+- **Zero-Dependency Bit-Exact Preflate & Container Engine (New in v4.0)** ([`src/transforms/preflate_engine.hpp`](src/transforms/preflate_engine.hpp), [`src/transforms/container_transform.hpp`](src/transforms/container_transform.hpp)):
+  - Recompresses already-DEFLATE-compressed files with **100% SHA-256 bit-exact container reconstruction** enforced by a mandatory **Verify-Before-Commit (`memcmp`)** gate:
+    - **PNG** (multi-IDAT concatenation, zlib unwrap, 8-bit scanline unfilter `None/Sub/Up/Average/Paeth` + `SubGreen` RGB decorrelation, exact IDAT split & CRC reconstruction).
+    - **ZIP / DOCX / XLSX / PPTX / JAR / APK / WHL** (including Data Descriptors & solid lowercase-extension grouping).
+    - **PDF `/FlateDecode`**, **GZIP**, and raw **Zlib** streams, with automatic **`PREFLATE -> WRT_LITE`** chaining on unpacked text/XML payloads!
+- **Dynamic ASCII-Safe WRT-lite, Media & RISC-V Pre-Transforms (New in v4.0)**:
+  - **`WRT_LITE`** ([`src/transforms/wrt_transform.hpp`](src/transforms/wrt_transform.hpp)): per-block Zipf-tiered high-byte (`0x80..0xFF`) majority-case word transform that preserves ASCII word/tag boundaries (`' '`, `'\n'`, `'<'`, `'>'`), making text/XML **both smaller (-46 KB to -90 KB on Silesia prose) and 1.4×–1.6× faster**!
+  - **`COLOR_YCOCG`** (in-place `SubGreen` for 24/32-bit BMP & PPM), **`AUDIO_MIDSIDE`** (exact modulo-$2^{16}$ lifting for 16-bit Stereo WAV), and **`BCJ_RISCV`** alongside `BCJ_ARM64` and `BCJ_X86` ([`src/transforms/media_transform.hpp`](src/transforms/media_transform.hpp), [`src/transforms/bcj_transform.hpp`](src/transforms/bcj_transform.hpp)).
+- **Seekable `.mbit` v4 Archives, Instant `<1 ms` `minbit ls` & Random-Access `minbit x` (New in v4.0)**:
+  - Directory archives (`minbit my_folder/`) automatically embed a **Seek Table + TAR Directory Index (`MBX4` 16-byte tail locator)** while remaining 100% stream/pipe-compatible and backward-compatible with v1/v2/v3 (plus `--format 3` to emit legacy v3 streams).
+  - **`minbit ls [--json] arc.tar.mbit`** lists all archive contents in **< 1 ms** with zero decompression; **`minbit x arc.tar.mbit path/to/file`** seeks directly to and decodes **only the overlapping blocks**!
+- **6-Way Bit-Exact Cross-Platform & WebAssembly SIMD128 Engine**:
+  - Archives compressed on **macOS (ARM64 NEON / Intel)**, **Linux (GCC/Clang x86-64/ARM64)**, **Windows (MSVC x64)**, **WebAssembly (`wasm32` + SIMD128)**, or **Scalar C++20** are guaranteed **100% bit-for-bit identical** and cross-decodable everywhere:
+    - Unified SIMD [`LogisticMixer`](src/core/mixer.hpp): `AVX2 _mm256_mulhrs_epi16` == `ARM64 NEON vqrdmulhq_s16` == `SSSE3 _mm_mulhrs_epi16` == `WASM-SIMD128 wasm_i16x8_q15mulr_sat` == scalar `(x * err2 + 16384) >> 15`, with **automatic x86-64 CPUID runtime dispatch** (`AVX2` → `SSSE3` → `SSE2`).
+    - Self-contained IEEE-754 deterministic `det_exp` / `det_log` / `det_round` in [`src/core/simd.hpp`](src/core/simd.hpp).
+- **Container-Aware RAM Safety & Defense-in-Depth Security**:
+  - Bounded-RAM pipelined parallelism, Linux **cgroup v2/v1 RAM detection**, 60% RAM guard on `-T0`, explicit `--mem-mb <N>`, live `stderr` progress/ETA, header **CRC-16**, per-block **CRC-32**, whole-stream **XXH64**, `--max-out-mb` anti-zip-bomb guard, **anti-CPU-bomb EOF-overrun abort**, **atomic temp-file writes**, kernel-level **`O_NOFOLLOW` TAR extraction** (`--max-entries`, `max_depth`), continuous **`libFuzzer` + ASan/UBSan**, and **SLSA Build Provenance** on GitHub Releases.
 
 ---
 
@@ -89,6 +94,19 @@ Download CLI + `libminbit` + `include/minbit.h` directly from [GitHub Releases](
 | **Ratio / bpb** | `100% / 8.00` | `24.71% / 1.98` | `23.39% / 1.87` | `22.86% / 1.83` | `22.66% / 1.81` | `18.45% / 1.48` | `20.11% / 1.61` | `18.76% / 1.50` | **`18.25% / 1.46`** |
 | **Enc / Dec MB/s** | — | `2.51 / 573.1` *(1T)* | `0.73 / 268.2` *(1T)* | `2.61 / 112.7` *(1T)* | `9.70 / 8.67` *(1T)* | `0.46 / 0.45` *(MT)* | **`2.40 / 2.11`** *(12T)* | `0.90 / 0.87` *(12T)* | `0.56 / 0.54` *(12T)* |
 
+> **MinBit v4.0 Leap (Preflate + WRT-lite)** — Measured on Apple M4 Pro (100% SHA-256 bit-exact verified):
+>
+> | Workload | Original | MinBit v3 | **MinBit v4.0** | Delta vs v3 | Active v4 Pipeline |
+> |---|---:|---:|---:|---:|---|
+> | **Real Chrome PNG screenshot** | 154,060 B | 144,766 B | **65,212 B** | **-55.0%** | `preflate` (PNG Unfilter + SubGreen) |
+> | **OOXML Document (`.docx`)** | 9,253 B | 2,369 B | **1,000 B** | **-57.8%** | `preflate -> wrt-lite` |
+> | **PDF (`/FlateDecode`)** | 5,712 B | 1,387 B | **592 B** | **-57.3%** | `preflate` (Zlib/PDF) |
+> | **GZIP archive (`gzip -9`)** | 18,938 B | 18,346 B | **6,918 B** | **-62.3%** | `preflate -> wrt-lite` |
+> | **`silesia/mozilla` (`-3 -T0`)** | 51,220,480 B | 11,698,763 B | **10,009,896 B** (`1.563 bpb`) | **-1.69 MB (-14.4%)** | `preflate` (2,310 ZIPs + 49 PNGs) |
+> | **`silesia/mozilla` (`-0 -T0`)** | 51,220,480 B | 12,936,448 B | **11,286,372 B** (`1.763 bpb`) | **-1.65 MB (-12.8%)** | `preflate` *(beats `zpaq -m5` at `-0`!)* |
+> | **`silesia/dickens` (`-3 -T1`)** | 10,192,446 B | 2,191,736 B | **2,145,834 B** (`1.684 bpb`) | **-45.9 KB (1.50× faster)** | `wrt-lite` |
+> | **Full Silesia 212 MB (`-0 -T0`)** | 211,938,580 B | 42,625,116 B (`2.40 MB/s`) | **41,461,796 B** (**`3.97 MB/s`**) | **-1.16 MB (+65% faster)** | `preflate` + `wrt-lite` + `bcj-x86` |
+
 > **Honest Positioning & Trade-Offs**:
 > - **vs. LZ77/LZMA codecs (`zstd`, `brotli`, `xz`)**: Context mixing decoders are symmetric with their encoders (`~2.1–4.3 MB/s` multi-core on `-0`, `~0.5–1.6 MB/s` on `-2/-3`; single-thread `-0` is `~0.4–0.6 MB/s`), unlike LZ decoders (`110–660 MB/s`). Throughput numbers in the table above explicitly note thread counts (`1T` vs `MT`/`12T`). Choose LZ codecs for latency-critical hot reads; choose MinBit when **minimizing storage/bandwidth bytes** matters most (archival, medical/scientific datasets, release payloads, cold backups).
 > - **vs. extreme research CM/neural compressors (`paq8px`, `cmix`, `nncp`)**: Specialized multi-GB / multi-hour engines with format-specific preprocessors (JPEG/PDF/DEFLATE/EXE parsers) achieve even higher ratios on Hutter Prize / Silesia, at the cost of much higher RAM, slower speed, and non-embeddable complexity. MinBit targets the practical **embeddable library sweet spot**: zero dependencies, stable C11 ABI + Python wheels, bounded-RAM streaming, multi-core parallelism, and a single general-purpose engine beating `zpaq -m5` across all 5 standard corpora.
@@ -113,7 +131,7 @@ bash tests/test_cross_simd.sh   # Verify ARM64-NEON, x86-64 AVX2/SSSE3/SSE2, Sca
 ### C11 Library API (`include/minbit.h`)
 Link via CMake `find_package(minbit CONFIG REQUIRED)` (`minbit::minbit` / `minbit::shared` / `minbit::static`), `pkg-config --cflags --libs minbit`, or directly against `libminbit.a` / `libminbit.{dylib,so,dll}`:
 ```cmake
-find_package(minbit 3.5 CONFIG REQUIRED)
+find_package(minbit 4.0 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE minbit::minbit)
 ```
 ```c
@@ -161,22 +179,29 @@ stats = minbit.compress_file(
 minbit.verify_file("scan.dcm.mbit")
 minbit.decompress_file("scan.dcm.mbit", "scan_restored.dcm")
 
-# Streaming directory archiving -> .tar.mbit (zero temp .tar, Zip-Slip hardened)
+# Streaming seekable directory archiving -> .tar.mbit (embedded MBX4 TAR index)
 minbit.compress_dir("my_dataset/", "my_dataset.tar.mbit", level=0, threads=0)
+members = minbit.list_dir("my_dataset.tar.mbit")                      # < 1 ms (zero decompression)
+readme_bytes = minbit.extract_member("my_dataset.tar.mbit", "my_dataset/README.md")  # random-access!
 minbit.extract_dir("my_dataset.tar.mbit", "restored_dir/")
 ```
-The bundled `minbit` CLI installed by `pip install minbit` maintains **100% flag & default-output parity** with the native C++ CLI (shorthand `minbit <file|dir>`, `.tar.mbit`, `-T 1` default on `c`, `--mem-mb`, `--progress`/`--no-progress`, `bench --json`, and `-` pipes).
+The bundled `minbit` CLI installed by `pip install minbit` maintains **100% flag & default-output parity** with the native C++ CLI (shorthand `minbit <file|dir>`, `.tar.mbit`, `ls [--json]`, `x <arc> <member>`, `-T 1` default on `c`, `--mem-mb`, `--progress`/`--no-progress`, `bench --json`, and `-` pipes).
 
 ### CLI Examples
 ```bash
 # Everyday shorthand (keeps original, refuses overwrite unless -f/--force)
-minbit report.pdf                           # -> creates report.pdf.mbit
-minbit report.pdf.mbit                      # -> restores report.pdf
-minbit -0 -T0 my_folder/                    # -> streams POSIX TAR -> my_folder.tar.mbit
-minbit my_folder.tar.mbit -C restored/      # -> safely extracts into restored/
+minbit report.pdf                           # -> creates report.pdf.mbit (auto Preflate!)
+minbit report.pdf.mbit                      # -> restores report.pdf (bit-exact SHA-256)
+minbit -0 -T0 my_folder/                    # -> seekable POSIX TAR -> my_folder.tar.mbit
+minbit ls my_folder.tar.mbit                # -> instant <1 ms directory listing
+minbit x my_folder.tar.mbit my_folder/a.txt -o a.txt  # -> random-access single-file extract
+minbit my_folder.tar.mbit -C restored/      # -> safely extracts entire directory into restored/
 
 # High-ratio multi-core compression with explicit RAM cap (e.g. 2 GiB budget)
 minbit c -3 -T0 --mem-mb 2048 input.dat output.mbit
+
+# Legacy .mbit v3 format output (100% bit-exact with v3.0..v3.5)
+minbit c --format 3 input.dat legacy_v3.mbit
 
 # Ultra 64 MiB Archival (-4 for enwik8/enwik9; auto-caps threads to 60% container/host RAM)
 minbit c -4 -T0 enwik8 enwik8.mbit
@@ -193,7 +218,8 @@ minbit t output.mbit
 ```
 
 ## Documentation & License
-- **Bitstream Format Specification**: [`FORMAT.md`](FORMAT.md) (frozen `.mbit` v3 spec & cross-platform determinism contract)
+- **Live Browser Playground (WASM-SIMD128)**: [neih4207.github.io/minbit](https://neih4207.github.io/minbit/)
+- **Bitstream Format Specification**: [`FORMAT.md`](FORMAT.md) (frozen `.mbit` v4 & legacy v3/v2/v1 spec + 6-way determinism contract)
 - **Release Notes**: [`CHANGELOG.md`](CHANGELOG.md)
 - **Contributing & Invariants**: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - **License**: [MIT License](LICENSE)

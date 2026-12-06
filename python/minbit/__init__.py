@@ -1,4 +1,4 @@
-"""MinBit — Cross-Platform Minimum-Bit Lossless Compression Library (Format v3).
+"""MinBit — Cross-Platform Minimum-Bit Lossless Compression Library (Format v4).
 
 Zero-dependency Python wrapper around the native C11 ``libminbit`` shared library.
 Archives compressed via Python are 100% bit-for-bit identical to archives produced
@@ -14,7 +14,9 @@ import io
 import os
 import platform
 import queue
+import struct
 import threading
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Optional, Union
@@ -33,6 +35,8 @@ __all__ = [
     "Stats",
     "HeaderInfo",
     "ExtractStats",
+    "TarMember",
+    "SeekIndexInfo",
     "version",
     "format_version",
     "simd_backend",
@@ -41,6 +45,9 @@ __all__ = [
     "safe_threads",
     "compress_bound",
     "inspect_header",
+    "read_seek_index",
+    "list_dir",
+    "extract_member",
     "compress",
     "decompress",
     "compress_file",
@@ -53,8 +60,8 @@ __all__ = [
     "open",
 ]
 
-__version__ = "3.5.0"
-MINBIT_FORMAT_VERSION = 3
+__version__ = "4.0.0"
+MINBIT_FORMAT_VERSION = 4
 MINBIT_MAX_LEVEL = 4
 MINBIT_MIN_BLOCK_SIZE = 32 * 1024
 MINBIT_MAX_BLOCK_SIZE = 64 * 1024 * 1024
@@ -77,6 +84,11 @@ _TRANSFORM_NAMES = {
     0: "none",
     1: "bcj-arm64",
     2: "bcj-x86",
+    3: "bcj-riscv",
+    4: "wrt-lite",
+    5: "color-ycocg",
+    6: "audio-midside",
+    7: "preflate",
 }
 
 
@@ -144,6 +156,33 @@ class ExtractStats:
     dirs: int
     links: int
     stats: Optional[Stats] = None
+
+
+@dataclass(frozen=True)
+class TarMember:
+    """Entry metadata from a seekable `.tar.mbit` v4 embedded directory index."""
+
+    path: str
+    type: str  # "file", "dir", or "symlink"
+    size: int
+    mode: int
+    offset: int
+    link_target: str = ""
+
+
+@dataclass(frozen=True)
+class SeekIndexInfo:
+    """Parsed `.mbit` v4 Seek Table and optional embedded TAR directory index."""
+
+    format_version: int
+    level: int
+    max_block_size: int
+    max_coded_size: int
+    total_raw_bytes: int
+    stream_xxh64: int
+    num_blocks: int
+    has_tar_index: bool
+    entries: tuple[TarMember, ...]
 
 
 # ---------------------------------------------------------------------------
@@ -227,10 +266,10 @@ class _CDecompressOptionsEx(ctypes.Structure):
 def _candidate_lib_names() -> list[str]:
     sysname = platform.system()
     if sysname == "Darwin":
-        return ["libminbit.dylib", "libminbit.3.dylib"]
+        return ["libminbit.dylib", "libminbit.4.dylib", "libminbit.3.dylib"]
     if sysname == "Windows":
         return ["minbit.dll", "libminbit.dll"]
-    return ["libminbit.so", "libminbit.so.3"]
+    return ["libminbit.so", "libminbit.so.4", "libminbit.so.3"]
 
 
 def _locate_library() -> str:
@@ -417,6 +456,35 @@ def _get_lib() -> ctypes.CDLL:
     ]
     lib.minbit_decompress_stream_cb_ex.restype = ctypes.c_int
 
+    lib.minbit_compress_dir_file_ex.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(_CCompressOptionsEx),
+        ctypes.POINTER(_CStats),
+    ]
+    lib.minbit_compress_dir_file_ex.restype = ctypes.c_int
+
+    lib.minbit_decompress_range_file.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+        ctypes.POINTER(_CDecompressOptionsEx),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.minbit_decompress_range_file.restype = ctypes.c_int
+
+    lib.minbit_decompress_range_alloc.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(_CDecompressOptionsEx),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.minbit_decompress_range_alloc.restype = ctypes.c_int
+
     _LIB = lib
     _LIB_PATH = path
     return lib
@@ -598,12 +666,12 @@ def _to_stats(st: _CStats) -> Stats:
 
 
 def version() -> str:
-    """Return the native libminbit version string (e.g. '3.5.0')."""
+    """Return the native libminbit version string (e.g. '4.0.0')."""
     return _get_lib().minbit_version_string().decode("ascii")
 
 
 def format_version() -> int:
-    """Return the native .mbit format version (3)."""
+    """Return the native .mbit format version (4)."""
     return int(_get_lib().minbit_format_version())
 
 
@@ -1303,33 +1371,288 @@ def compress_dir(
     max_memory_bytes: int = 0,
     on_progress: Optional[ProgressCallback] = None,
 ) -> Stats:
-    """Stream-archive a directory as deterministic POSIX USTAR/PAX TAR into a `.tar.mbit` file.
+    """Stream-archive a directory as deterministic POSIX USTAR/PAX TAR into a seekable `.tar.mbit` v4 file.
 
-    Never writes a temporary `.tar` file to disk; RAM remains strictly bounded.
-    The resulting `.tar.mbit` archive is 100% compatible with the C++ `minbit` CLI and standard `tar`.
+    Never writes a temporary `.tar` file to disk; RAM remains strictly bounded and embeds
+    the v4 Seek Table + TAR Directory Index (MBX4) for < 1 ms `list_dir()` & `extract_member()`.
+    The resulting `.tar.mbit` archive is 100% bit-exact with the C++ `minbit` CLI.
     """
-    from ._tar import TarDirStream
+    lib = _get_lib()
+    copt, _prog_keep, prog_exc = _make_compress_opt_ex(
+        level, threads, block_size, auto_transform, allow_raw_fallback, max_memory_bytes, on_progress
+    )
+    st_out = _CStats()
+    rc = lib.minbit_compress_dir_file_ex(
+        os.fsencode(os.fspath(src_dir)),
+        os.fsencode(os.fspath(dst_path)),
+        ctypes.byref(copt),
+        ctypes.byref(st_out),
+    )
+    if prog_exc[0] is not None:
+        raise prog_exc[0]
+    _raise_for_status(lib, rc)
+    return _to_stats(st_out)
 
-    tar_in = TarDirStream(src_dir)
-    total_hint = tar_in.total_bytes
-    wrapped_prog: Optional[ProgressCallback] = None
-    if on_progress is not None:
-        wrapped_prog = lambda done, _tot: on_progress(done, total_hint)
-    try:
-        with builtins.open(dst_path, "wb") as fout:
-            return compress_stream(
-                tar_in,  # type: ignore[arg-type]
-                fout,
-                level=level,
-                threads=threads,
-                block_size=block_size,
-                auto_transform=auto_transform,
-                allow_raw_fallback=allow_raw_fallback,
-                max_memory_bytes=max_memory_bytes,
-                on_progress=wrapped_prog,
+
+def _crc16_ccitt(data: bytes) -> int:
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def _sanitize_member_rel_path(raw_path: str) -> str:
+    if not raw_path or "\x00" in raw_path:
+        raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "unsafe empty/NUL archive member path")
+    if raw_path[0] in ("/", "\\") or (len(raw_path) >= 2 and raw_path[0].isalpha() and raw_path[1] == ":"):
+        raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, f"refusing absolute archive member path: {raw_path}")
+    segs: list[str] = []
+    for seg in raw_path.replace("\\", "/").split("/"):
+        if seg == "..":
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, f"refusing path traversal member: {raw_path}")
+        if seg and seg != ".":
+            segs.append(seg)
+    if not segs:
+        raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, f"invalid member path: {raw_path}")
+    return "/".join(segs)
+
+
+def read_seek_index(archive_path: PathLike) -> SeekIndexInfo:
+    """Read and authenticate the `.mbit` v4 Seek Table and embedded TAR index in < 1 ms."""
+    _HEADER_V4 = 16
+    _FOOTER_V3 = 21
+    _TAIL_SZ = 16
+    _MAX_EXT = 64 * 1024 * 1024
+    _MAX_ENTRIES = 1_000_000
+
+    with builtins.open(archive_path, "rb") as f:
+        hdr = f.read(_HEADER_V4)
+        if len(hdr) != _HEADER_V4 or hdr[:4] != b"MBIT":
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "not a valid .mbit archive")
+        ver = hdr[4]
+        if ver != 4:
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, f"seek index requires .mbit v4 (got v{ver})")
+        stored_crc16 = struct.unpack_from("<H", hdr, 14)[0]
+        if stored_crc16 != _crc16_ccitt(hdr[:14]):
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "v4 header CRC-16 mismatch")
+        flags = hdr[5]
+        if (flags & 0xE0) != 0:
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "unsupported reserved v4 header flags")
+        has_seek = bool(flags & 0x08)
+        has_tar = bool(flags & 0x10)
+        if not has_seek:
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "archive does not contain a v4 seek table")
+        level = flags & 0x07
+        max_blk, max_coded = struct.unpack_from("<II", hdr, 6)
+
+        f.seek(0, os.SEEK_END)
+        file_size = f.tell()
+        if file_size < _HEADER_V4 + _FOOTER_V3 + 6 + _TAIL_SZ:
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "truncated v4 seekable archive")
+
+        f.seek(file_size - _TAIL_SZ)
+        tail = f.read(_TAIL_SZ)
+        if len(tail) != _TAIL_SZ or tail[12:16] != b"MBX4":
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "missing or corrupt MBX4 tail locator")
+        ext_len, ext_crc = struct.unpack_from("<QI", tail, 0)
+        max_allowed = file_size - _HEADER_V4 - _FOOTER_V3 - _TAIL_SZ
+        if ext_len < 6 or ext_len > _MAX_EXT or ext_len > max_allowed:
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "v4 seek extension length out of bounds")
+
+        footer_off = file_size - _TAIL_SZ - ext_len - _FOOTER_V3
+        f.seek(footer_off)
+        ftr = f.read(_FOOTER_V3)
+        if len(ftr) != _FOOTER_V3 or ftr[0] != 0x08:
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "corrupt core footer before seek extension")
+        total_raw, stream_xxh64, total_blocks = struct.unpack_from("<QQI", ftr, 1)
+
+        ext = f.read(ext_len)
+        if len(ext) != ext_len:
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "truncated v4 seek extension payload")
+        if (zlib.crc32(ext) & 0xFFFFFFFF) != ext_crc:
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "v4 seek extension CRC-32 mismatch")
+
+    ext_ver, ext_flags, num_blocks = struct.unpack_from("<BBI", ext, 0)
+    if ext_ver != 1:
+        raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, f"unsupported seek extension version {ext_ver}")
+    if ext_flags != (1 if has_tar else 0):
+        raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "seek extension flags mismatch with header")
+    if num_blocks != total_blocks:
+        raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "seek table block count mismatch with footer")
+
+    pos = 6
+    blk_table_len = num_blocks * 12
+    if pos + blk_table_len > len(ext):
+        raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "truncated v4 seek block table")
+    raw_cursor = 0
+    prev_off = 0
+    for i in range(num_blocks):
+        comp_off, rsz = struct.unpack_from("<QI", ext, pos)
+        pos += 12
+        if comp_off < _HEADER_V4 or comp_off >= footer_off or (i > 0 and comp_off <= prev_off):
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "corrupt block offset in seek table")
+        if rsz == 0 or rsz > max_blk:
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "invalid block raw_size in seek table")
+        raw_cursor += rsz
+        prev_off = comp_off
+    if raw_cursor != total_raw:
+        raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "seek table total_raw_bytes mismatch")
+
+    entries: list[TarMember] = []
+    if has_tar:
+        if pos + 4 > len(ext):
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "truncated TAR index count")
+        (num_entries,) = struct.unpack_from("<I", ext, pos)
+        pos += 4
+        if num_entries > _MAX_ENTRIES:
+            raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "TAR index entry count exceeds limit")
+        for _ in range(num_entries):
+            if pos + 25 > len(ext):
+                raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "truncated TAR index entry")
+            tflag, mode, data_off, fsz, plen, llen = struct.unpack_from("<BIQQHH", ext, pos)
+            pos += 25
+            if pos + plen + llen > len(ext):
+                raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "truncated TAR index strings")
+            if data_off > total_raw or fsz > total_raw - data_off:
+                raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "TAR index entry range out of bounds")
+            path_s = ext[pos : pos + plen].decode("utf-8", errors="surrogateescape")
+            pos += plen
+            link_s = ext[pos : pos + llen].decode("utf-8", errors="surrogateescape")
+            pos += llen
+            tname = "dir" if tflag == ord("5") else ("symlink" if tflag == ord("2") else "file")
+            entries.append(
+                TarMember(
+                    path=path_s,
+                    type=tname,
+                    size=fsz,
+                    mode=mode,
+                    offset=data_off,
+                    link_target=link_s,
+                )
             )
-    finally:
-        tar_in.close()
+    if pos != len(ext):
+        raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "trailing garbage inside seek extension")
+
+    return SeekIndexInfo(
+        format_version=ver,
+        level=level,
+        max_block_size=max_blk,
+        max_coded_size=max_coded,
+        total_raw_bytes=total_raw,
+        stream_xxh64=stream_xxh64,
+        num_blocks=num_blocks,
+        has_tar_index=has_tar,
+        entries=tuple(entries),
+    )
+
+
+def list_dir(archive_path: PathLike) -> list[TarMember]:
+    """Return all TAR members from a seekable `.tar.mbit` v4 archive in < 1 ms (zero decompression)."""
+    idx = read_seek_index(archive_path)
+    if not idx.has_tar_index:
+        raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "archive does not contain an embedded TAR index")
+    return list(idx.entries)
+
+
+def _find_tar_member(idx: SeekIndexInfo, member_path: str) -> TarMember:
+    req = member_path
+    while req.startswith("./"):
+        req = req[2:]
+    for e in idx.entries:
+        if e.path == req:
+            return e
+    matches = [e for e in idx.entries if "/" in e.path and e.path.split("/", 1)[1] == req]
+    if len(matches) == 1:
+        return matches[0]
+    raise KeyError(f"Member not found in archive index: {member_path}")
+
+
+def extract_member(
+    archive_path: PathLike,
+    member_path: str,
+    dst_path: Optional[PathLike] = None,
+    *,
+    out_dir: Optional[PathLike] = None,
+    force: bool = False,
+    threads: int = 0,
+    max_output_bytes: int = 0,
+    max_memory_bytes: int = 0,
+    on_progress: Optional[ProgressCallback] = None,
+) -> Union[bytes, Path]:
+    """Random-access extract a single regular file from a seekable `.tar.mbit` v4 archive.
+
+    Decodes ONLY the compressed blocks overlapping the requested file!
+    - When both `dst_path` and `out_dir` are None, returns the file contents as `bytes`.
+    - When `dst_path` or `out_dir` is given, writes the file safely and returns its `Path`.
+    """
+    idx = read_seek_index(archive_path)
+    if not idx.has_tar_index:
+        raise MinBitCorruptError(_MINBIT_ERR_CORRUPT_DATA, "archive does not contain an embedded TAR index")
+    member = _find_tar_member(idx, member_path)
+    if member.type != "file":
+        raise MinBitInvalidArgError(
+            _MINBIT_ERR_INVALID_ARG,
+            f"Member is not a regular file (type={member.type}): {member.path}",
+        )
+
+    lib = _get_lib()
+    dopt, _prog_keep, prog_exc = _make_decompress_opt_ex(
+        threads, max_output_bytes, True, max_memory_bytes, on_progress
+    )
+    blocks_dec = ctypes.c_uint32(0)
+
+    if dst_path is None and out_dir is None:
+        out_ptr = ctypes.c_void_p(0)
+        out_sz = ctypes.c_size_t(0)
+        rc = lib.minbit_decompress_range_alloc(
+            os.fsencode(os.fspath(archive_path)),
+            member.offset,
+            member.size,
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_sz),
+            ctypes.byref(dopt),
+            ctypes.byref(blocks_dec),
+        )
+        if prog_exc[0] is not None:
+            lib.minbit_free(out_ptr)
+            raise prog_exc[0]
+        if rc != _MINBIT_OK:
+            _raise_for_status(lib, rc)
+        try:
+            return ctypes.string_at(out_ptr.value, out_sz.value) if out_sz.value > 0 else b""
+        finally:
+            lib.minbit_free(out_ptr)
+
+    if dst_path is not None:
+        final_dst = Path(os.fspath(dst_path))
+    else:
+        safe_rel = _sanitize_member_rel_path(member.path)
+        assert out_dir is not None
+        final_dst = Path(os.fspath(out_dir)) / Path(*safe_rel.split("/"))
+        final_dst.parent.mkdir(parents=True, exist_ok=True)
+
+    if not force and final_dst.exists():
+        raise FileExistsError(
+            f"Refusing to overwrite existing file '{final_dst}' (pass force=True to overwrite)"
+        )
+
+    rc = lib.minbit_decompress_range_file(
+        os.fsencode(os.fspath(archive_path)),
+        member.offset,
+        member.size,
+        os.fsencode(os.fspath(final_dst)),
+        ctypes.byref(dopt),
+        ctypes.byref(blocks_dec),
+    )
+    if prog_exc[0] is not None:
+        raise prog_exc[0]
+    _raise_for_status(lib, rc)
+    return final_dst
 
 
 def extract_dir(

@@ -9,6 +9,7 @@
 #include <ostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -20,7 +21,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
-#else
+#elif !defined(__EMSCRIPTEN__)
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -39,7 +40,9 @@ inline void setup_binary_stdio() noexcept {
 
 // Return true if stdout is connected to an interactive terminal.
 inline bool stdout_is_tty() noexcept {
-#if defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+    return false;
+#elif defined(_WIN32)
     return _isatty(_fileno(stdout)) != 0;
 #else
     return isatty(fileno(stdout)) != 0;
@@ -48,7 +51,9 @@ inline bool stdout_is_tty() noexcept {
 
 // Return true if stderr is connected to an interactive terminal (for live progress bars).
 inline bool stderr_is_tty() noexcept {
-#if defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+    return false;
+#elif defined(_WIN32)
     return _isatty(_fileno(stderr)) != 0;
 #else
     return isatty(fileno(stderr)) != 0;
@@ -97,7 +102,9 @@ inline uint64_t parse_cgroup_memory_limit(const std::string& raw, uint64_t host_
 // On Linux containers (Docker/Kubernetes), honors cgroup v2 (`memory.max`) and cgroup v1
 // (`memory.limit_in_bytes`) so auto-threading (-T0) never triggers container OOM-kill.
 inline uint64_t detect_system_ram_bytes() noexcept {
-#if defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+    return 256ULL * 1024ULL * 1024ULL;
+#elif defined(_WIN32)
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) {
@@ -215,5 +222,36 @@ inline void write_le64(uint8_t* p, uint64_t v) noexcept {
     write_le32(p, static_cast<uint32_t>(v & 0xFFFFFFFFu));
     write_le32(p + 4, static_cast<uint32_t>(v >> 32));
 }
+
+// ============================================================================
+// .mbit v4 Seek Table & Embedded TAR Directory Index Structures
+// ============================================================================
+
+struct TarIndexEntry {
+    uint8_t typeflag = '0';        // '0' = regular file, '5' = directory, '2' = symlink
+    uint32_t mode = 0644u;         // POSIX permissions
+    uint64_t data_raw_offset = 0;  // Exact byte offset of file payload inside uncompressed TAR stream
+    uint64_t file_size = 0;        // File payload byte length (0 for dirs/symlinks)
+    std::string path;              // POSIX '/'-separated UTF-8 archive path
+    std::string link_target;       // Symlink target (empty unless typeflag == '2')
+};
+
+struct SeekBlockEntry {
+    uint64_t comp_offset = 0;      // Byte offset of block header inside .mbit file
+    uint64_t raw_offset = 0;       // Cumulative uncompressed byte offset of this block
+    uint32_t raw_size = 0;         // Uncompressed byte length of this block
+};
+
+struct SeekIndex {
+    uint8_t format_version = 4;
+    int level = 0;
+    uint32_t max_block_size = 0;
+    uint32_t max_coded_size = 0;
+    uint64_t total_raw_bytes = 0;
+    uint64_t stream_xxh64 = 0;
+    bool has_tar_index = false;
+    std::vector<SeekBlockEntry> blocks;
+    std::vector<TarIndexEntry> tar_entries;
+};
 
 }  // namespace minbit

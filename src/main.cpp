@@ -245,23 +245,75 @@ private:
 };
 
 const char* transform_name(minbit::TransformId tid) {
-    switch (tid) {
-        case minbit::TransformId::BCJ_ARM64: return "bcj-arm64";
-        case minbit::TransformId::BCJ_X86: return "bcj-x86";
-        default: return "none";
+    return minbit::TransformPipeline::name(tid);
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8u);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
     }
+    return out;
+}
+
+std::string sanitize_member_rel_path(const std::string& raw_path) {
+    if (raw_path.empty() || raw_path.find('\0') != std::string::npos) {
+        throw std::runtime_error("minbit x: unsafe empty/NUL archive member path");
+    }
+    if (raw_path[0] == '/' || raw_path[0] == '\\' ||
+        minbit::tar_detail::has_windows_drive_prefix(raw_path)) {
+        throw std::runtime_error("minbit x: refusing absolute archive member path: " + raw_path);
+    }
+    std::string norm;
+    size_t i = 0;
+    while (i < raw_path.size()) {
+        size_t j = raw_path.find_first_of("/\\", i);
+        if (j == std::string::npos) j = raw_path.size();
+        const std::string seg = raw_path.substr(i, j - i);
+        if (seg == "..") {
+            throw std::runtime_error("minbit x: refusing path traversal ('..') member: " + raw_path);
+        }
+        if (!seg.empty() && seg != ".") {
+            if (!norm.empty()) norm.push_back('/');
+            norm += seg;
+        }
+        i = (j < raw_path.size()) ? (j + 1u) : j;
+    }
+    if (norm.empty()) {
+        throw std::runtime_error("minbit x: invalid member path: " + raw_path);
+    }
+    return norm;
 }
 
 void print_usage() {
     std::cerr
-        << "MinBit v3.5.0 — Cross-Platform Streaming Minimum-Bit Lossless Compressor ["
+        << "MinBit v4.0.0 — Cross-Platform Streaming Minimum-Bit Lossless Compressor ["
         << minbit::active_simd_name() << ", " << minbit::MinBitCodec::resolve_threads(0)
         << " HW threads]\n"
         << "Usage:\n"
         << "  minbit [options] <file|dir>              Auto-compress to <file>.mbit or <dir>.tar.mbit\n"
         << "  minbit [options] <file.mbit|.tar.mbit>   Auto-decompress file or safely extract .tar.mbit\n"
-        << "  minbit c [-0..-4] [-T <N>] [--mem-mb <N>] [-f] [input|dir|-] [output|-]\n"
+        << "  minbit c [-0..-4] [-T <N>] [--mem-mb <N>] [--seekable] [-f] [input|dir|-] [output|-]\n"
         << "  minbit d [-T <N>] [--max-out-mb <N>] [-C <dir>] [--untar] [-f] [input|-] [output|-]\n"
+        << "  minbit ls [--json] <archive.tar.mbit>    Instant <1 ms listing of seekable v4 index\n"
+        << "  minbit x <archive.tar.mbit> <member> [-o <dst>|-] [-C <dir>] [-f]  Random-access extract\n"
         << "  minbit t [-T <N>] [--max-out-mb <N>] [--mem-mb <N>] <input.mbit|->\n"
         << "  minbit bench [-0..-4] [-T <N>] [--block-kb <N>] [--mem-mb <N>] [--json] <input>\n"
         << "  minbit analyze [-1..-4] [--no-transform] <input>\n"
@@ -269,7 +321,9 @@ void print_usage() {
         << "\n"
         << "Examples:\n"
         << "  minbit report.pdf                        -> creates report.pdf.mbit (keeps original)\n"
-        << "  minbit -0 -T0 my_folder/                 -> streams POSIX TAR -> my_folder.tar.mbit\n"
+        << "  minbit -0 -T0 my_folder/                 -> seekable POSIX TAR -> my_folder.tar.mbit\n"
+        << "  minbit ls my_folder.tar.mbit             -> instant <1 ms directory listing\n"
+        << "  minbit x my_folder.tar.mbit my_folder/a.txt -o a.txt  -> random-access single file\n"
         << "  minbit my_folder.tar.mbit -C restored/   -> safely extracts into restored/\n"
         << "  tar cf - dir | minbit c -0 -T0 > dir.tar.mbit\n"
         << "  minbit d dir.tar.mbit - | tar xf -\n"
@@ -284,14 +338,16 @@ void print_usage() {
         << "  -T 1             Single continuous stream (absolute best ratio, default for c)\n"
         << "  -T 0 / -T <N>    Parallel streaming across all / N CPU cores (cgroup RAM-safe on -T0)\n"
         << "  -f / --force     Allow overwriting existing files on auto-output or TAR extraction\n"
-        << "  -o / --output P  Explicit output path (shorthand mode)\n"
+        << "  -o / --output P  Explicit output path (shorthand / extract mode)\n"
         << "  -C / --out-dir D Destination directory for .tar.mbit extraction (default '.')\n"
         << "  -d / --decompress Force decompression in shorthand mode\n"
         << "  -x / --untar     Extract decompressed TAR stream into -C <dir>\n"
+        << "  --seekable       Embed v4 Seek Table + MBX4 tail locator (automatic for directories)\n"
         << "  --mem-mb <N>     Cap total worker RAM budget in MiB (auto-scales thread count)\n"
         << "  --block-kb <N>   Explicit streaming block size in KiB (32..65536)\n"
         << "  --max-out-mb <N> Anti-zip-bomb maximum decoded output limit in MiB\n"
         << "  --max-entries N  Anti-inode-bomb max TAR entries on extract (default 100000)\n"
+        << "  --format 3|4     Bitstream format version on compress (default 4; 3 = v3 compat)\n"
         << "  --progress       Force live progress/ETA on stderr (auto on interactive TTY)\n"
         << "  --no-progress    Disable live progress output\n"
         << "  -q / --quiet     Suppress summary and progress status output\n";
@@ -300,6 +356,8 @@ void print_usage() {
 bool is_known_subcommand(const std::string& s) {
     return s == "c" || s == "compress" ||
            s == "d" || s == "decompress" ||
+           s == "ls" || s == "list" ||
+           s == "x" || s == "extract" ||
            s == "t" || s == "test" ||
            s == "bench" || s == "analyze";
 }
@@ -316,7 +374,7 @@ int main(int argc, char** argv) {
 
     const std::string first = argv[1];
     if (first == "-V" || first == "--version" || first == "version") {
-        std::cout << "minbit 3.5.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
+        std::cout << "minbit 4.0.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
                   << ", simd=" << minbit::active_simd_name() << ")\n";
         return 0;
     }
@@ -380,11 +438,20 @@ int main(int argc, char** argv) {
         } else if (a == "--max-entries" && i + 1 < argc) {
             long long me = std::atoll(argv[++i]);
             if (me >= 0) max_entries = static_cast<size_t>(me);
+        } else if (a == "--format" && i + 1 < argc) {
+            std::string fv = argv[++i];
+            if (fv == "3" || fv == "v3") opt.format_version = 3;
+            else if (fv == "4" || fv == "v4") opt.format_version = 4;
+            else {
+                std::cerr << "Error: --format must be 3 or 4\n";
+                return 1;
+            }
         } else if ((a == "-C" || a == "--out-dir") && i + 1 < argc) {
             out_dir = argv[++i];
         } else if ((a == "-o" || a == "--output") && i + 1 < argc) {
             explicit_out = argv[++i];
         } else if (a == "-f" || a == "--force") force = true;
+        else if (a == "--seekable") opt.emit_seek_table = true;
         else if (a == "-d" || a == "--decompress") want_decompress = true;
         else if (a == "-x" || a == "--untar") want_untar = true;
         else if (a == "--no-transform") opt.auto_transform = false;
@@ -398,7 +465,7 @@ int main(int argc, char** argv) {
             force_progress = false;
         } else if (a == "-q" || a == "--quiet") quiet = true;
         else if (a == "-V" || a == "--version") {
-            std::cout << "minbit 3.5.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
+            std::cout << "minbit 4.0.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
                       << ", simd=" << minbit::active_simd_name() << ")\n";
             return 0;
         } else if (a == "-h" || a == "--help") {
@@ -421,7 +488,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!explicit_out.empty()) {
+    if (!explicit_out.empty() && cmd != "x" && cmd != "extract") {
         if (pos.size() == 1) {
             pos.push_back(explicit_out);
         } else {
@@ -472,6 +539,10 @@ int main(int argc, char** argv) {
                 tar_in_buf = std::make_unique<minbit::TarInputStreamBuf>(in_path);
                 opt.known_input_size = tar_in_buf->total_bytes();
                 tar_entries = tar_in_buf->entry_count();
+                if (opt.format_version == 4) {
+                    opt.emit_seek_table = true;
+                    opt.tar_index = tar_in_buf->index_entries();
+                }
                 tar_in_stream = std::make_unique<std::istream>(tar_in_buf.get());
             } else if (!use_stdin) {
                 fin.open(in_path, std::ios::binary);
@@ -630,6 +701,160 @@ int main(int argc, char** argv) {
                     if (auto_derived) log << " -> " << out_path;
                     log << "\n";
                 }
+            }
+        } else if (cmd == "ls" || cmd == "list") {
+            if (pos.size() != 1) {
+                print_usage();
+                return 1;
+            }
+            std::ifstream fin(pos[0], std::ios::binary);
+            if (!fin) throw std::runtime_error("Cannot open archive: " + pos[0]);
+
+            minbit::SeekIndex idx;
+            minbit::MinBitCodec::read_seek_index(fin, idx);
+
+            if (json_out) {
+                std::ostringstream xxh_hex;
+                xxh_hex << std::hex << std::uppercase << std::setw(16) << std::setfill('0')
+                        << idx.stream_xxh64;
+                std::cout << "{\"archive\":\"" << json_escape(pos[0]) << "\""
+                          << ",\"format_version\":" << static_cast<int>(idx.format_version)
+                          << ",\"level\":" << idx.level
+                          << ",\"blocks\":" << idx.blocks.size()
+                          << ",\"total_raw_bytes\":" << idx.total_raw_bytes
+                          << ",\"stream_xxh64\":\"0x" << xxh_hex.str() << "\""
+                          << ",\"has_tar_index\":" << (idx.has_tar_index ? "true" : "false")
+                          << ",\"entries\":[";
+                for (size_t i = 0; i < idx.tar_entries.size(); ++i) {
+                    const auto& e = idx.tar_entries[i];
+                    const char* tstr = (e.typeflag == '5') ? "dir"
+                                     : (e.typeflag == '2') ? "symlink"
+                                                           : "file";
+                    if (i > 0) std::cout << ",";
+                    std::cout << "{\"path\":\"" << json_escape(e.path) << "\""
+                              << ",\"type\":\"" << tstr << "\""
+                              << ",\"size\":" << e.file_size
+                              << ",\"mode\":" << e.mode
+                              << ",\"offset\":" << e.data_raw_offset;
+                    if (!e.link_target.empty()) {
+                        std::cout << ",\"link_target\":\"" << json_escape(e.link_target) << "\"";
+                    }
+                    std::cout << "}";
+                }
+                std::cout << "]}\n";
+            } else if (idx.has_tar_index) {
+                size_t n_files = 0, n_dirs = 0, n_links = 0;
+                for (const auto& e : idx.tar_entries) {
+                    char tc = (e.typeflag == '5') ? 'd' : ((e.typeflag == '2') ? 'l' : '-');
+                    if (tc == 'd') ++n_dirs;
+                    else if (tc == 'l') ++n_links;
+                    else ++n_files;
+                    std::cout << tc << std::oct << std::setw(4) << std::setfill('0')
+                              << (e.mode & 07777u) << std::dec << std::setfill(' ')
+                              << " " << std::setw(12) << e.file_size << "  " << e.path;
+                    if (e.typeflag == '2' && !e.link_target.empty()) {
+                        std::cout << " -> " << e.link_target;
+                    }
+                    std::cout << "\n";
+                }
+                if (!quiet) {
+                    std::cout << idx.tar_entries.size() << " entries (" << n_files << " files, "
+                              << n_dirs << " dirs, " << n_links << " symlinks), "
+                              << idx.total_raw_bytes << " bytes across " << idx.blocks.size()
+                              << " blocks (L" << idx.level << ")\n";
+                }
+            } else {
+                std::cout << pos[0] << ": seekable .mbit v"
+                          << static_cast<int>(idx.format_version) << " (L" << idx.level
+                          << ", " << idx.blocks.size() << " blocks, "
+                          << idx.total_raw_bytes << " raw bytes, XXH64=0x"
+                          << std::hex << std::uppercase << std::setw(16) << std::setfill('0')
+                          << idx.stream_xxh64 << std::dec << ")\n";
+            }
+        } else if (cmd == "x" || cmd == "extract") {
+            if (pos.size() != 2) {
+                print_usage();
+                return 1;
+            }
+            const std::string& arc_path = pos[0];
+            std::string member_req = pos[1];
+            while (member_req.rfind("./", 0) == 0) member_req.erase(0, 2);
+
+            std::ifstream fin(arc_path, std::ios::binary);
+            if (!fin) throw std::runtime_error("Cannot open archive: " + arc_path);
+
+            minbit::SeekIndex idx;
+            minbit::MinBitCodec::read_seek_index(fin, idx);
+            if (!idx.has_tar_index) {
+                throw std::runtime_error("Archive does not contain an embedded TAR index");
+            }
+
+            const minbit::TarIndexEntry* found = nullptr;
+            for (const auto& e : idx.tar_entries) {
+                if (e.path == member_req) {
+                    found = &e;
+                    break;
+                }
+            }
+            if (!found) {
+                // Fallback: match relative path after stripping the root folder prefix if unambiguous
+                size_t matches = 0;
+                for (const auto& e : idx.tar_entries) {
+                    const size_t slash = e.path.find('/');
+                    if (slash != std::string::npos && e.path.substr(slash + 1u) == member_req) {
+                        found = &e;
+                        ++matches;
+                    }
+                }
+                if (matches != 1u) found = nullptr;
+            }
+            if (!found) {
+                throw std::runtime_error("Member not found in archive index: " + member_req);
+            }
+            if (found->typeflag != '0') {
+                throw std::runtime_error("Member is not a regular file (use full extract for dirs/symlinks): " + found->path);
+            }
+
+            const bool use_stdout = (explicit_out == "-");
+            std::string dst_path;
+            if (!use_stdout) {
+                if (!explicit_out.empty()) {
+                    dst_path = explicit_out;
+                } else {
+                    const std::string safe_rel = sanitize_member_rel_path(found->path);
+                    const std::filesystem::path root = out_dir.empty()
+                        ? std::filesystem::path(".")
+                        : minbit::tar_detail::utf8_to_path(out_dir);
+                    const std::filesystem::path full = root / minbit::tar_detail::utf8_to_path(safe_rel);
+                    if (full.has_parent_path()) {
+                        std::filesystem::create_directories(full.parent_path());
+                    }
+                    dst_path = minbit::tar_detail::path_to_utf8(full);
+                }
+                check_no_overwrite(dst_path, force);
+            }
+
+            const auto t0 = std::chrono::steady_clock::now();
+            std::unique_ptr<AtomicOutputFile> atomic_out;
+            if (!use_stdout) {
+                atomic_out = std::make_unique<AtomicOutputFile>(dst_path);
+            }
+            std::ostream& out_s = use_stdout ? std::cout : atomic_out->stream();
+            uint32_t blocks_dec = 0;
+            minbit::MinBitCodec::decompress_range(
+                fin, found->data_raw_offset, found->file_size, out_s, dopt, &blocks_dec);
+            if (atomic_out) atomic_out->commit();
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+
+            if (!quiet) {
+                std::ostream& log = use_stdout ? std::cerr : std::cout;
+                log << std::fixed << std::setprecision(1)
+                    << "Extracted " << found->path << " (" << found->file_size
+                    << " bytes, decoded " << blocks_dec << "/" << idx.blocks.size()
+                    << " blocks in " << ms << " ms)";
+                if (!use_stdout) log << " -> " << dst_path;
+                log << "\n";
             }
         } else if (cmd == "t" || cmd == "test") {
             if (pos.size() > 1) {

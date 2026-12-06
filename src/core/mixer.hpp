@@ -18,6 +18,7 @@ namespace minbit {
 //   - ARM64 NEON   (macOS Apple Silicon, Linux ARM64, Windows ARM64)
 //   - x86-64 AVX2  (Windows, Linux, Intel macOS) — 16 weights/iter via madd_epi16 + mulhrs_epi16
 //   - x86-64 SSSE3 / SSE2 (universal x86-64 baseline)
+//   - WebAssembly SIMD128 (browsers & Node.js via wasm_i32x4_dot_i16x8 + wasm_i16x8_q15mulr_sat)
 //   - Portable C++20 scalar fallback
 //
 // Weight update rule:
@@ -159,6 +160,20 @@ public:
         m1.finish_predict(vaddvq_s32(a1));
         m2.finish_predict(vaddvq_s32(a2));
         m3.finish_predict(vaddvq_s32(a3));
+#elif MINBIT_SIMD_WASM
+        v128_t a0 = wasm_i32x4_splat(0), a1 = wasm_i32x4_splat(0);
+        v128_t a2 = wasm_i32x4_splat(0), a3 = wasm_i32x4_splat(0);
+        for (size_t i = 0; i < n; i += 8) {
+            const v128_t xv = wasm_v128_load(x + i);
+            a0 = wasm_i32x4_add(a0, wasm_i32x4_dot_i16x8(wasm_v128_load(w0 + i), xv));
+            a1 = wasm_i32x4_add(a1, wasm_i32x4_dot_i16x8(wasm_v128_load(w1 + i), xv));
+            a2 = wasm_i32x4_add(a2, wasm_i32x4_dot_i16x8(wasm_v128_load(w2 + i), xv));
+            a3 = wasm_i32x4_add(a3, wasm_i32x4_dot_i16x8(wasm_v128_load(w3 + i), xv));
+        }
+        m0.finish_predict(hsum_wasm_i32x4(a0));
+        m1.finish_predict(hsum_wasm_i32x4(a1));
+        m2.finish_predict(hsum_wasm_i32x4(a2));
+        m3.finish_predict(hsum_wasm_i32x4(a3));
 #elif MINBIT_X86_RUNTIME_DISPATCH
         int32_t sums[4];
         x86_dispatch().dot4(w0, w1, w2, w3, x, n, sums);
@@ -226,6 +241,23 @@ public:
             };
             upd(w0, ev0); upd(w1, ev1); upd(w2, ev2); upd(w3, ev3);
         }
+#elif MINBIT_SIMD_WASM
+        const v128_t ev0 = wasm_i16x8_splat(e0);
+        const v128_t ev1 = wasm_i16x8_splat(e1);
+        const v128_t ev2 = wasm_i16x8_splat(e2);
+        const v128_t ev3 = wasm_i16x8_splat(e3);
+        const v128_t wmin = wasm_i16x8_splat(W_MIN);
+        const v128_t wmax = wasm_i16x8_splat(W_MAX);
+        for (size_t i = 0; i < n; i += 8) {
+            const v128_t xv = wasm_v128_load(x + i);
+            auto upd = [&](int16_t* wp, v128_t ev) {
+                v128_t wv = wasm_v128_load(wp + i);
+                v128_t nw = wasm_i16x8_add_sat(wv, wasm_i16x8_q15mulr_sat(xv, ev));
+                nw = wasm_i16x8_min(wasm_i16x8_max(nw, wmin), wmax);
+                wasm_v128_store(wp + i, nw);
+            };
+            upd(w0, ev0); upd(w1, ev1); upd(w2, ev2); upd(w3, ev3);
+        }
 #elif MINBIT_X86_RUNTIME_DISPATCH
         x86_dispatch().upd4(w0, w1, w2, w3, x, n, e0, e1, e2, e3);
 #else
@@ -281,6 +313,17 @@ public:
         m0.finish_predict(vaddvq_s32(a0));
         m1.finish_predict(vaddvq_s32(a1));
         m2.finish_predict(vaddvq_s32(a2));
+#elif MINBIT_SIMD_WASM
+        v128_t a0 = wasm_i32x4_splat(0), a1 = wasm_i32x4_splat(0), a2 = wasm_i32x4_splat(0);
+        for (size_t i = 0; i < n; i += 8) {
+            const v128_t xv = wasm_v128_load(x + i);
+            a0 = wasm_i32x4_add(a0, wasm_i32x4_dot_i16x8(wasm_v128_load(w0 + i), xv));
+            a1 = wasm_i32x4_add(a1, wasm_i32x4_dot_i16x8(wasm_v128_load(w1 + i), xv));
+            a2 = wasm_i32x4_add(a2, wasm_i32x4_dot_i16x8(wasm_v128_load(w2 + i), xv));
+        }
+        m0.finish_predict(hsum_wasm_i32x4(a0));
+        m1.finish_predict(hsum_wasm_i32x4(a1));
+        m2.finish_predict(hsum_wasm_i32x4(a2));
 #elif MINBIT_X86_RUNTIME_DISPATCH
         int32_t sums[3];
         x86_dispatch().dot3(w0, w1, w2, x, n, sums);
@@ -337,6 +380,22 @@ public:
                 int16x8_t nw = vqaddq_s16(wv, vqrdmulhq_s16(xv, ev));
                 nw = vminq_s16(vmaxq_s16(nw, wmin), wmax);
                 vst1q_s16(wp + i, nw);
+            };
+            upd(w0, ev0); upd(w1, ev1); upd(w2, ev2);
+        }
+#elif MINBIT_SIMD_WASM
+        const v128_t ev0 = wasm_i16x8_splat(e0);
+        const v128_t ev1 = wasm_i16x8_splat(e1);
+        const v128_t ev2 = wasm_i16x8_splat(e2);
+        const v128_t wmin = wasm_i16x8_splat(W_MIN);
+        const v128_t wmax = wasm_i16x8_splat(W_MAX);
+        for (size_t i = 0; i < n; i += 8) {
+            const v128_t xv = wasm_v128_load(x + i);
+            auto upd = [&](int16_t* wp, v128_t ev) {
+                v128_t wv = wasm_v128_load(wp + i);
+                v128_t nw = wasm_i16x8_add_sat(wv, wasm_i16x8_q15mulr_sat(xv, ev));
+                nw = wasm_i16x8_min(wasm_i16x8_max(nw, wmin), wmax);
+                wasm_v128_store(wp + i, nw);
             };
             upd(w0, ev0); upd(w1, ev1); upd(w2, ev2);
         }
@@ -426,6 +485,26 @@ public:
         m4.finish_predict(vaddvq_s32(a4));
         m5.finish_predict(vaddvq_s32(a5));
         m6.finish_predict(vaddvq_s32(a6));
+#elif MINBIT_SIMD_WASM
+        v128_t a0 = wasm_i32x4_splat(0), a1 = wasm_i32x4_splat(0), a2 = wasm_i32x4_splat(0), a3 = wasm_i32x4_splat(0);
+        v128_t a4 = wasm_i32x4_splat(0), a5 = wasm_i32x4_splat(0), a6 = wasm_i32x4_splat(0);
+        for (size_t i = 0; i < n; i += 8) {
+            const v128_t xv = wasm_v128_load(x + i);
+            a0 = wasm_i32x4_add(a0, wasm_i32x4_dot_i16x8(wasm_v128_load(ws[0] + i), xv));
+            a1 = wasm_i32x4_add(a1, wasm_i32x4_dot_i16x8(wasm_v128_load(ws[1] + i), xv));
+            a2 = wasm_i32x4_add(a2, wasm_i32x4_dot_i16x8(wasm_v128_load(ws[2] + i), xv));
+            a3 = wasm_i32x4_add(a3, wasm_i32x4_dot_i16x8(wasm_v128_load(ws[3] + i), xv));
+            a4 = wasm_i32x4_add(a4, wasm_i32x4_dot_i16x8(wasm_v128_load(ws[4] + i), xv));
+            a5 = wasm_i32x4_add(a5, wasm_i32x4_dot_i16x8(wasm_v128_load(ws[5] + i), xv));
+            a6 = wasm_i32x4_add(a6, wasm_i32x4_dot_i16x8(wasm_v128_load(ws[6] + i), xv));
+        }
+        m0.finish_predict(hsum_wasm_i32x4(a0));
+        m1.finish_predict(hsum_wasm_i32x4(a1));
+        m2.finish_predict(hsum_wasm_i32x4(a2));
+        m3.finish_predict(hsum_wasm_i32x4(a3));
+        m4.finish_predict(hsum_wasm_i32x4(a4));
+        m5.finish_predict(hsum_wasm_i32x4(a5));
+        m6.finish_predict(hsum_wasm_i32x4(a6));
 #elif MINBIT_X86_RUNTIME_DISPATCH
         int32_t sums[7];
         x86_dispatch().dot7(ws, x, n, sums);
@@ -512,6 +591,27 @@ public:
             upd(ws[0], ev0); upd(ws[1], ev1); upd(ws[2], ev2); upd(ws[3], ev3);
             upd(ws[4], ev4); upd(ws[5], ev5); upd(ws[6], ev6);
         }
+#elif MINBIT_SIMD_WASM
+        const v128_t ev0 = wasm_i16x8_splat(errs[0]);
+        const v128_t ev1 = wasm_i16x8_splat(errs[1]);
+        const v128_t ev2 = wasm_i16x8_splat(errs[2]);
+        const v128_t ev3 = wasm_i16x8_splat(errs[3]);
+        const v128_t ev4 = wasm_i16x8_splat(errs[4]);
+        const v128_t ev5 = wasm_i16x8_splat(errs[5]);
+        const v128_t ev6 = wasm_i16x8_splat(errs[6]);
+        const v128_t wmin = wasm_i16x8_splat(W_MIN);
+        const v128_t wmax = wasm_i16x8_splat(W_MAX);
+        for (size_t i = 0; i < n; i += 8) {
+            const v128_t xv = wasm_v128_load(x + i);
+            auto upd = [&](int16_t* wp, v128_t ev) {
+                v128_t wv = wasm_v128_load(wp + i);
+                v128_t nw = wasm_i16x8_add_sat(wv, wasm_i16x8_q15mulr_sat(xv, ev));
+                nw = wasm_i16x8_min(wasm_i16x8_max(nw, wmin), wmax);
+                wasm_v128_store(wp + i, nw);
+            };
+            upd(ws[0], ev0); upd(ws[1], ev1); upd(ws[2], ev2); upd(ws[3], ev3);
+            upd(ws[4], ev4); upd(ws[5], ev5); upd(ws[6], ev6);
+        }
 #elif MINBIT_X86_RUNTIME_DISPATCH
         x86_dispatch().upd7(ws, x, n, errs);
 #else
@@ -559,6 +659,12 @@ public:
             acc1 = vmlal_s16(acc1, vget_high_s16(wv), vget_high_s16(xv));
         }
         return vaddvq_s32(vaddq_s32(acc0, acc1));
+#elif MINBIT_SIMD_WASM
+        v128_t acc = wasm_i32x4_splat(0);
+        for (size_t i = 0; i < n; i += 8) {
+            acc = wasm_i32x4_add(acc, wasm_i32x4_dot_i16x8(wasm_v128_load(w + i), wasm_v128_load(x + i)));
+        }
+        return hsum_wasm_i32x4(acc);
 #elif MINBIT_X86_RUNTIME_DISPATCH
         return x86_dispatch().dot1(w, x, n);
 #elif MINBIT_SIMD_SSE2
@@ -603,6 +709,17 @@ public:
             nw = vminq_s16(vmaxq_s16(nw, wmin), wmax);
             vst1q_s16(w + i, nw);
         }
+#elif MINBIT_SIMD_WASM
+        const v128_t ev = wasm_i16x8_splat(err2);
+        const v128_t wmin = wasm_i16x8_splat(W_MIN);
+        const v128_t wmax = wasm_i16x8_splat(W_MAX);
+        for (size_t i = 0; i < n; i += 8) {
+            v128_t wv = wasm_v128_load(w + i);
+            v128_t xv = wasm_v128_load(x + i);
+            v128_t nw = wasm_i16x8_add_sat(wv, wasm_i16x8_q15mulr_sat(xv, ev));
+            nw = wasm_i16x8_min(wasm_i16x8_max(nw, wmin), wmax);
+            wasm_v128_store(w + i, nw);
+        }
 #elif MINBIT_X86_RUNTIME_DISPATCH
         x86_dispatch().upd1(w, x, n, err2);
 #elif MINBIT_SIMD_SSSE3
@@ -643,6 +760,13 @@ public:
     }
 
 private:
+#if MINBIT_SIMD_WASM
+    static inline int32_t hsum_wasm_i32x4(v128_t v) noexcept {
+        return wasm_i32x4_extract_lane(v, 0) + wasm_i32x4_extract_lane(v, 1) +
+               wasm_i32x4_extract_lane(v, 2) + wasm_i32x4_extract_lane(v, 3);
+    }
+#endif
+
 #if MINBIT_SIMD_AVX2
     static inline int32_t hsum_avx2_epi32(__m256i v) noexcept {
         __m128i lo = _mm256_castsi256_si128(v);

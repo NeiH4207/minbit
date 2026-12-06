@@ -10,6 +10,11 @@ enum class TransformId : uint8_t {
     NONE = 0,
     BCJ_ARM64 = 1,
     BCJ_X86 = 2,
+    BCJ_RISCV = 3,
+    WRT_LITE = 4,
+    COLOR_YCOCG = 5,
+    AUDIO_MIDSIDE = 6,
+    PREFLATE_CONTAINER = 7,
 };
 
 // Strictly bijective (100% lossless for any byte array) executable branch filters.
@@ -36,6 +41,7 @@ public:
             uint16_t e_machine = static_cast<uint16_t>(data[18] | (data[19] << 8));
             if (e_machine == 183u) return TransformId::BCJ_ARM64;  // EM_AARCH64
             if (e_machine == 3u || e_machine == 62u) return TransformId::BCJ_X86;
+            if (e_machine == 243u) return TransformId::BCJ_RISCV;  // EM_RISCV
         }
         // PE / DOS MZ header
         if (data[0] == 'M' && data[1] == 'Z' && len >= 64) {
@@ -74,6 +80,8 @@ public:
             transform_arm64(data, len, true);
         } else if (id == TransformId::BCJ_X86) {
             transform_x86(data, len, true);
+        } else if (id == TransformId::BCJ_RISCV) {
+            transform_riscv(data, len, true);
         }
     }
 
@@ -83,6 +91,8 @@ public:
             transform_arm64(data, len, false);
         } else if (id == TransformId::BCJ_X86) {
             transform_x86(data, len, false);
+        } else if (id == TransformId::BCJ_RISCV) {
+            transform_riscv(data, len, false);
         }
     }
 
@@ -154,6 +164,29 @@ private:
                 i += 5;
             } else {
                 ++i;
+            }
+        }
+    }
+
+    // Strictly bijective RISC-V 32-bit JAL (opcode 0x6F) relative-to-absolute converter.
+    // Modifies only bits [31:12] of 4-byte aligned instructions whose bits [6:0] == 0x6F.
+    static void transform_riscv(uint8_t* data, size_t len, bool is_encode) noexcept {
+        for (size_t i = 0; i + 4 <= len; i += 4) {
+            uint32_t inst = read_le32(data + i);
+            if ((inst & 0x7Fu) == 0x6Fu) {
+                uint32_t imm20 = ((inst >> 21) & 0x3FFu) |
+                                 (((inst >> 20) & 0x1u) << 10) |
+                                 (((inst >> 12) & 0xFFu) << 11) |
+                                 (((inst >> 31) & 0x1u) << 19);
+                const uint32_t delta = static_cast<uint32_t>(i >> 1) & 0xFFFFFu;
+                imm20 = is_encode ? ((imm20 + delta) & 0xFFFFFu)
+                                  : ((imm20 - delta) & 0xFFFFFu);
+                uint32_t enc = (inst & 0x00000FFFu) |
+                               ((imm20 & 0x3FFu) << 21) |
+                               (((imm20 >> 10) & 0x1u) << 20) |
+                               (((imm20 >> 11) & 0xFFu) << 12) |
+                               (((imm20 >> 19) & 0x1u) << 31);
+                write_le32(data + i, enc);
             }
         }
     }

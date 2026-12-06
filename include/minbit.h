@@ -9,11 +9,11 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * MinBit Public C11 API (Format v3)
+ * MinBit Public C11 API (Format v4, backward-compatible with v1/v2/v3)
  * ============================================================================
- * Zero-dependency, cross-platform (macOS, Linux, Windows) lossless compression
- * library with bit-for-bit identical archives across ARM64 NEON, x86-64 AVX2,
- * SSSE3, SSE2, and scalar backends.
+ * Zero-dependency, cross-platform (macOS, Linux, Windows, WebAssembly) lossless
+ * compression library with bit-for-bit identical archives across ARM64 NEON,
+ * x86-64 AVX2, SSSE3, SSE2, WebAssembly SIMD128, and scalar backends.
  *
  * Thread safety:
  *   - All functions are reentrant and safe to call concurrently from multiple
@@ -23,11 +23,11 @@ extern "C" {
  * ============================================================================
  */
 
-#define MINBIT_VERSION_MAJOR 3
-#define MINBIT_VERSION_MINOR 5
+#define MINBIT_VERSION_MAJOR 4
+#define MINBIT_VERSION_MINOR 0
 #define MINBIT_VERSION_PATCH 0
 
-#define MINBIT_FORMAT_VERSION 3u
+#define MINBIT_FORMAT_VERSION 4u
 #define MINBIT_MAX_LEVEL 4
 #define MINBIT_MIN_BLOCK_SIZE (32u * 1024u)
 #define MINBIT_MAX_BLOCK_SIZE (64u * 1024u * 1024u)
@@ -58,9 +58,14 @@ typedef enum minbit_status {
 } minbit_status_t;
 
 typedef enum minbit_transform {
-    MINBIT_TRANSFORM_NONE      = 0,
-    MINBIT_TRANSFORM_BCJ_ARM64 = 1,
-    MINBIT_TRANSFORM_BCJ_X86   = 2
+    MINBIT_TRANSFORM_NONE               = 0,
+    MINBIT_TRANSFORM_BCJ_ARM64          = 1,
+    MINBIT_TRANSFORM_BCJ_X86            = 2,
+    MINBIT_TRANSFORM_BCJ_RISCV          = 3,
+    MINBIT_TRANSFORM_WRT_LITE           = 4,
+    MINBIT_TRANSFORM_COLOR_YCOCG        = 5,
+    MINBIT_TRANSFORM_AUDIO_MIDSIDE      = 6,
+    MINBIT_TRANSFORM_PREFLATE_CONTAINER = 7
 } minbit_transform_t;
 
 typedef struct minbit_compress_options {
@@ -286,6 +291,38 @@ MINBIT_API minbit_status_t minbit_decompress_stream_cb_ex(minbit_read_fn read_fn
                                                           void* write_ctx,
                                                           const minbit_decompress_options_ex_t* opt,
                                                           minbit_stats_t* out_stats);
+
+/* ============================================================================
+ * Seekable Archive & Directory API (v4.0.0+: TAR Index + Random-Access Range)
+ * ============================================================================
+ */
+
+/* Stream-archive a directory as deterministic POSIX USTAR/PAX TAR directly into
+ * a seekable .tar.mbit v4 archive with an embedded TAR directory index (MBX4). */
+MINBIT_API minbit_status_t minbit_compress_dir_file_ex(const char* src_dir,
+                                                       const char* dst_path,
+                                                       const minbit_compress_options_ex_t* opt,
+                                                       minbit_stats_t* out_stats);
+
+/* Random-access extraction of byte range [raw_offset, raw_offset + raw_length)
+ * from a seekable .mbit v4 archive, decoding ONLY overlapping blocks.
+ * out_blocks_decoded (optional, may be NULL) receives the number of blocks decoded. */
+MINBIT_API minbit_status_t minbit_decompress_range_file(const char* src_path,
+                                                        uint64_t raw_offset,
+                                                        uint64_t raw_length,
+                                                        const char* dst_path,
+                                                        const minbit_decompress_options_ex_t* opt,
+                                                        uint32_t* out_blocks_decoded);
+
+/* Library-allocating variant of minbit_decompress_range_file (release *out_buf
+ * via minbit_free). Ideal for FFI / Python single-member in-memory reads. */
+MINBIT_API minbit_status_t minbit_decompress_range_alloc(const char* src_path,
+                                                         uint64_t raw_offset,
+                                                         uint64_t raw_length,
+                                                         uint8_t** out_buf,
+                                                         size_t* out_size,
+                                                         const minbit_decompress_options_ex_t* opt,
+                                                         uint32_t* out_blocks_decoded);
 
 #ifdef __cplusplus
 }  /* extern "C" */

@@ -56,8 +56,8 @@ static int64_t test_write_cb(void* ctx, const void* buf, size_t num_bytes) {
 }
 
 static void test_metadata_and_options(void) {
-    assert(strcmp(minbit_version_string(), "3.5.0") == 0);
-    assert(minbit_format_version() == 3u);
+    assert(strcmp(minbit_version_string(), "4.0.0") == 0);
+    assert(minbit_format_version() == 4u);
     assert(minbit_simd_backend() != NULL && strlen(minbit_simd_backend()) > 0);
     assert(strcmp(minbit_status_string(MINBIT_OK), "OK") == 0);
     assert(minbit_status_string(MINBIT_ERR_OUTPUT_LIMIT) != NULL);
@@ -80,11 +80,11 @@ static void test_buffer_and_alloc_api(void) {
     uint8_t comp_small[256];
     size_t comp_sz = 0;
     assert(minbit_compress_buffer(NULL, 0, comp_small, sizeof(comp_small), &comp_sz, NULL) == MINBIT_OK);
-    assert(comp_sz == 33u);
+    assert(comp_sz == 37u);
 
     minbit_header_info_t hinfo;
     assert(minbit_inspect_header(comp_small, comp_sz, &hinfo) == MINBIT_OK);
-    assert(hinfo.format_version == 3u && hinfo.level == 2);
+    assert(hinfo.format_version == 4u && hinfo.level == 2);
 
     size_t dec_sz = 999u;
     assert(minbit_decompress_buffer(comp_small, comp_sz, NULL, 0, &dec_sz, NULL) == MINBIT_OK);

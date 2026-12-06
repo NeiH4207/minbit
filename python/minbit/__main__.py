@@ -177,6 +177,8 @@ def _print_usage() -> None:
         "  minbit [options] <file.mbit|.tar.mbit>   Auto-decompress file or safely extract .tar.mbit\n"
         "  minbit c [-0..-4] [-T <N>] [--mem-mb <N>] [-f] [input|dir|-] [output|-]\n"
         "  minbit d [-T <N>] [--max-out-mb <N>] [-C <dir>] [--untar] [-f] [input|-] [output|-]\n"
+        "  minbit ls [--json] <archive.tar.mbit>    Instant <1 ms listing of seekable v4 index\n"
+        "  minbit x <archive.tar.mbit> <member> [-o <dst>|-] [-C <dir>] [-f]  Random-access extract\n"
         "  minbit t [-T <N>] [--max-out-mb <N>] [--mem-mb <N>] <input.mbit|->\n"
         "  minbit bench [-0..-4] [-T <N>] [--block-kb <N>] [--mem-mb <N>] [--json] <input>\n"
         "  minbit --version\n"
@@ -198,7 +200,7 @@ def _print_usage() -> None:
     )
 
 
-_SUBCOMMANDS = {"c", "compress", "d", "decompress", "t", "test", "bench"}
+_SUBCOMMANDS = {"c", "compress", "d", "decompress", "ls", "list", "x", "extract", "t", "test", "bench"}
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -321,7 +323,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             cmd = "c"
 
-    if explicit_out:
+    if explicit_out and cmd not in ("x", "extract"):
         if len(pos) == 1:
             pos.append(explicit_out)
         else:
@@ -360,30 +362,38 @@ def main(argv: Optional[list[str]] = None) -> int:
             prog = _CliProgress("compress", show_prog)
             tar_entries = 0
             try:
-                if is_dir:
+                if is_dir and not use_stdout:
+                    with _atomic_output_path(out_path) as tmp_out:
+                        st = minbit.compress_dir(
+                            in_path,
+                            tmp_out,
+                            level=level,
+                            threads=threads_c,
+                            block_size=bsz,
+                            auto_transform=auto_transform,
+                            allow_raw_fallback=allow_raw_fallback,
+                            max_memory_bytes=mem_bytes,
+                            on_progress=prog if show_prog else None,
+                        )
+                    tar_entries = len(minbit.list_dir(out_path))
+                elif is_dir:
                     tar_stream = TarDirStream(in_path)
                     tar_entries = tar_stream.entry_count
                     tot_hint = tar_stream.total_bytes
                     cb = (lambda d, _t: prog(d, tot_hint)) if show_prog else None
                     try:
-                        with ExitStack() as stack:
-                            if use_stdout:
-                                out_f = sys.stdout.buffer
-                            else:
-                                tmp_out = stack.enter_context(_atomic_output_path(out_path))
-                                out_f = stack.enter_context(builtins.open(tmp_out, "wb"))
-                            st = minbit.compress_stream(
-                                tar_stream,  # type: ignore[arg-type]
-                                out_f,
-                                level=level,
-                                threads=threads_c,
-                                block_size=bsz,
-                                auto_transform=auto_transform,
-                                allow_raw_fallback=allow_raw_fallback,
-                                max_memory_bytes=mem_bytes,
-                                on_progress=cb,
-                            )
-                            out_f.flush()
+                        st = minbit.compress_stream(
+                            tar_stream,  # type: ignore[arg-type]
+                            sys.stdout.buffer,
+                            level=level,
+                            threads=threads_c,
+                            block_size=bsz,
+                            auto_transform=auto_transform,
+                            allow_raw_fallback=allow_raw_fallback,
+                            max_memory_bytes=mem_bytes,
+                            on_progress=cb,
+                        )
+                        sys.stdout.buffer.flush()
                     finally:
                         tar_stream.close()
                 elif not use_stdin and not use_stdout:
@@ -545,6 +555,116 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
             return 0
 
+        if cmd in ("ls", "list"):
+            if len(pos) != 1:
+                _print_usage()
+                return 1
+            idx_info = minbit.read_seek_index(pos[0])
+            if json_out:
+                entries_json = []
+                for e in idx_info.entries:
+                    item: dict[str, object] = {
+                        "path": e.path,
+                        "type": e.type,
+                        "size": e.size,
+                        "mode": e.mode,
+                        "offset": e.offset,
+                    }
+                    if e.link_target:
+                        item["link_target"] = e.link_target
+                    entries_json.append(item)
+                print(
+                    json.dumps(
+                        {
+                            "archive": pos[0],
+                            "format_version": idx_info.format_version,
+                            "level": idx_info.level,
+                            "blocks": idx_info.num_blocks,
+                            "total_raw_bytes": idx_info.total_raw_bytes,
+                            "stream_xxh64": f"0x{idx_info.stream_xxh64:016X}",
+                            "has_tar_index": idx_info.has_tar_index,
+                            "entries": entries_json,
+                        },
+                        separators=(",", ":"),
+                    )
+                )
+            elif idx_info.has_tar_index:
+                n_files = n_dirs = n_links = 0
+                for e in idx_info.entries:
+                    tc = "d" if e.type == "dir" else ("l" if e.type == "symlink" else "-")
+                    if tc == "d":
+                        n_dirs += 1
+                    elif tc == "l":
+                        n_links += 1
+                    else:
+                        n_files += 1
+                    suffix = f" -> {e.link_target}" if e.type == "symlink" and e.link_target else ""
+                    print(f"{tc}{e.mode & 0o7777:04o} {e.size:12d}  {e.path}{suffix}")
+                if not quiet:
+                    print(
+                        f"{len(idx_info.entries)} entries ({n_files} files, {n_dirs} dirs, {n_links} symlinks), "
+                        f"{idx_info.total_raw_bytes} bytes across {idx_info.num_blocks} blocks (L{idx_info.level})"
+                    )
+            else:
+                print(
+                    f"{pos[0]}: seekable .mbit v{idx_info.format_version} (L{idx_info.level}, "
+                    f"{idx_info.num_blocks} blocks, {idx_info.total_raw_bytes} raw bytes, "
+                    f"XXH64=0x{idx_info.stream_xxh64:016X})"
+                )
+            return 0
+
+        if cmd in ("x", "extract"):
+            if len(pos) != 2:
+                _print_usage()
+                return 1
+            arc_path, member_req = pos[0], pos[1]
+            t0 = time.monotonic()
+            if explicit_out == "-":
+                data = minbit.extract_member(
+                    arc_path,
+                    member_req,
+                    threads=threads_d,
+                    max_output_bytes=max_out,
+                    max_memory_bytes=mem_bytes,
+                )
+                assert isinstance(data, bytes)
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+                if not quiet:
+                    ms = (time.monotonic() - t0) * 1000.0
+                    print(f"Extracted {member_req} ({len(data)} bytes in {ms:.1f} ms)", file=sys.stderr)
+            else:
+                if explicit_out:
+                    _check_no_overwrite(explicit_out, force)
+                    with _atomic_output_path(explicit_out) as tmp_out:
+                        minbit.extract_member(
+                            arc_path,
+                            member_req,
+                            dst_path=tmp_out,
+                            force=True,
+                            threads=threads_d,
+                            max_output_bytes=max_out,
+                            max_memory_bytes=mem_bytes,
+                        )
+                    dst_final = explicit_out
+                else:
+                    dest = out_dir or "."
+                    res_path = minbit.extract_member(
+                        arc_path,
+                        member_req,
+                        out_dir=dest,
+                        force=force,
+                        threads=threads_d,
+                        max_output_bytes=max_out,
+                        max_memory_bytes=mem_bytes,
+                    )
+                    dst_final = str(res_path)
+                if not quiet:
+                    ms = (time.monotonic() - t0) * 1000.0
+                    sz = os.path.getsize(dst_final)
+                    print(f"Extracted {member_req} ({sz} bytes in {ms:.1f} ms) -> {dst_final}")
+            return 0
+
         if cmd in ("t", "test"):
             if len(pos) > 1:
                 _print_usage()
@@ -636,7 +756,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     f"B={cst.num_blocks} T={cst.threads_used} | {cst.transform} | OK"
                 )
             return 0
-    except (minbit.MinBitError, OSError, ValueError) as exc:
+    except (minbit.MinBitError, OSError, ValueError, KeyError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
