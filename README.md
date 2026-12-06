@@ -1,6 +1,7 @@
 # MinBit — Cross-Platform Minimum-Bit Lossless Compressor
 
 [![CI](https://github.com/NeiH4207/minbit/actions/workflows/ci.yml/badge.svg)](https://github.com/NeiH4207/minbit/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/minbit.svg)](https://pypi.org/project/minbit/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Standard: C++20 / C11](https://img.shields.io/badge/Standard-C%2B%2B20%20%7C%20C11-informational.svg)](include/minbit.h)
 [![Format: .mbit v3](https://img.shields.io/badge/Format-.mbit%20v3-brightgreen.svg)](FORMAT.md)
@@ -20,10 +21,9 @@ brew install NeiH4207/minbit/minbit
 ```
 
 ### Python (`pip`)
+Prebuilt native wheels for **macOS (ARM64 & Intel)**, **Linux (`manylinux_2_28` x86-64 & aarch64)**, and **Windows (x64)** — zero compiler or runtime dependencies required:
 ```bash
-# Install from source / GitHub (or PyPI once published)
-pip install git+https://github.com/NeiH4207/minbit.git
-# Verify bundled native library & SIMD backend:
+pip install minbit
 python -m minbit --version
 ```
 
