@@ -192,7 +192,7 @@ jobs:
           txt = p.read_text()
           target = "head \"https://github.com/NeiH4207/minbit.git\", branch: \"main\""
           assert target in txt, "Expected head stanza in Formula/minbit.rb"
-          p.write_text(txt.replace(target, f"head \"file://{ws}\", branch: \"ci-brew-head\""))
+          p.write_text(txt.replace(target, f"head \"file://{ws}\", using: :git, branch: \"ci-brew-head\""))
           '
           brew install --build-from-source --HEAD --verbose neih4207/minbit/minbit
           minbit --version
