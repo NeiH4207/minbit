@@ -172,9 +172,15 @@
     .status-line.err { color: var(--red); }
     .results-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 12px;
       margin-bottom: 18px;
+    }
+    @media (max-width: 740px) {
+      .results-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 420px) {
+      .results-grid { grid-template-columns: 1fr; }
     }
     .metric {
       background: var(--surface-2);
@@ -218,11 +224,13 @@
       padding: 12px 14px;
       border-radius: 10px;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.79rem;
+      font-size: 0.74rem;
+      line-height: 1.6;
       background: rgba(52, 211, 153, 0.09);
       border: 1px solid rgba(52, 211, 153, 0.35);
       color: #a7f3d0;
-      word-break: break-all;
+      overflow-x: auto;
+      white-space: pre;
     }
     .hidden { display: none; }
     footer {
@@ -451,9 +459,9 @@
         verifyBox.style.color = ok ? "#a7f3d0" : "#fecaca";
         verifyBox.innerHTML =
           `<strong>${ok ? "BIT-EXACT VERIFIED (SHA-256 MATCH)" : "MISMATCH!"}</strong> — ` +
-          `Restored ${fmtBytes(m.restoredSize)} in ${m.elapsedMs.toFixed(1)} ms<br/>` +
-          `Original SHA-256: ${currentState.origSha256}<br/>` +
-          `Restored SHA-256: ${m.restoredSha256}<br/>` +
+          `Restored ${fmtBytes(m.restoredSize)} in ${m.elapsedMs.toFixed(1)} ms\n` +
+          `Original SHA-256: ${currentState.origSha256}\n` +
+          `Restored SHA-256: ${m.restoredSha256}\n` +
           `Archive  SHA-256: ${currentState.arcSha256}`;
         setBusy(false, ok ? "Round-trip SHA-256 verification PASSED (100% bit-exact)!" : "Verification failed!");
       }
@@ -560,16 +568,36 @@
     }
 
     async function makeSamplePng() {
-      const w = 192, h = 192;
+      const w = 320, h = 240;
       const raw = new Uint8Array(h * (1 + w * 3));
       const pixels = new Uint8Array(w * h * 3);
       for (let y = 0; y < h; y++) {
         for (let x = 0; x < w; x++) {
           const i = (y * w + x) * 3;
-          const wave = Math.sin(x * 0.06) * Math.cos(y * 0.06) * 40;
-          const g = Math.max(0, Math.min(255, Math.round(90 + (x * 0.55) + (y * 0.35) + wave)));
-          const r = Math.max(0, Math.min(255, Math.round(g + 28 + Math.sin((x + y) * 0.04) * 18)));
-          const b = Math.max(0, Math.min(255, Math.round(g - 24 + Math.cos((x - y) * 0.05) * 16)));
+          // Rich UI dashboard card + smooth background gradient (realistic screenshot profile)
+          const inCard = x >= 28 && x < 292 && y >= 24 && y < 216;
+          const inHeader = inCard && y < 62;
+          const inBar = inCard && y >= 150 && y < 176 && x >= 52 && x < 240;
+          let r, g, b;
+          if (inHeader) {
+            g = Math.round(42 + (x * 0.14));
+            r = g - 12;
+            b = Math.min(255, g + 34);
+          } else if (inBar) {
+            g = Math.round(165 + (x - 52) * 0.25);
+            r = Math.round(g - 95);
+            b = Math.round(g + 20);
+          } else if (inCard) {
+            const wave = Math.sin(x * 0.05) * Math.cos(y * 0.05) * 14;
+            g = Math.max(0, Math.min(255, Math.round(30 + (y * 0.12) + wave)));
+            r = Math.max(0, Math.min(255, g - 6));
+            b = Math.max(0, Math.min(255, g + 18));
+          } else {
+            const wave = Math.sin(x * 0.04) * Math.cos(y * 0.04) * 28;
+            g = Math.max(0, Math.min(255, Math.round(70 + (x * 0.22) + (y * 0.26) + wave)));
+            r = Math.max(0, Math.min(255, Math.round(g + 16 + Math.sin((x + y) * 0.03) * 12)));
+            b = Math.max(0, Math.min(255, Math.round(g - 14 + Math.cos((x - y) * 0.03) * 12)));
+          }
           pixels[i] = r; pixels[i + 1] = g; pixels[i + 2] = b;
         }
       }

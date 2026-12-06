@@ -65,7 +65,7 @@ class _FailingWriter:
 
 class TestMinBitPythonAPI(unittest.TestCase):
     def test_metadata(self) -> None:
-        self.assertEqual(minbit.version(), "4.0.0")
+        self.assertEqual(minbit.version(), "4.0.1")
         self.assertEqual(minbit.format_version(), 4)
         self.assertTrue(len(minbit.simd_backend()) > 0)
         self.assertTrue(os.path.isfile(minbit.library_path()))
@@ -323,7 +323,7 @@ class TestMinBitPythonAPI(unittest.TestCase):
             check=True,
             env=env,
         )
-        self.assertIn("4.0.0", ver.stdout)
+        self.assertIn("4.0.1", ver.stdout)
 
         # Full binary stdin -> stdout pipe round-trip using -0 shorthand flag
         raw = (b"Python CLI pipe streaming test payload 0123456789\n" * 2000)

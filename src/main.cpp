@@ -304,7 +304,7 @@ std::string sanitize_member_rel_path(const std::string& raw_path) {
 
 void print_usage() {
     std::cerr
-        << "MinBit v4.0.0 — Cross-Platform Streaming Minimum-Bit Lossless Compressor ["
+        << "MinBit v4.0.1 — Cross-Platform Streaming Minimum-Bit Lossless Compressor ["
         << minbit::active_simd_name() << ", " << minbit::MinBitCodec::resolve_threads(0)
         << " HW threads]\n"
         << "Usage:\n"
@@ -374,7 +374,7 @@ int main(int argc, char** argv) {
 
     const std::string first = argv[1];
     if (first == "-V" || first == "--version" || first == "version") {
-        std::cout << "minbit 4.0.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
+        std::cout << "minbit 4.0.1 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
                   << ", simd=" << minbit::active_simd_name() << ")\n";
         return 0;
     }
@@ -465,7 +465,7 @@ int main(int argc, char** argv) {
             force_progress = false;
         } else if (a == "-q" || a == "--quiet") quiet = true;
         else if (a == "-V" || a == "--version") {
-            std::cout << "minbit 4.0.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
+            std::cout << "minbit 4.0.1 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
                       << ", simd=" << minbit::active_simd_name() << ")\n";
             return 0;
         } else if (a == "-h" || a == "--help") {

@@ -7,6 +7,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#include <direct.h>
+#define TEST_MKDIR(p) _mkdir(p)
+#define TEST_RMDIR(p) _rmdir(p)
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#define TEST_MKDIR(p) mkdir((p), 0755)
+#define TEST_RMDIR(p) rmdir(p)
+#endif
+
 /* Helper for custom fragmented streaming callbacks */
 typedef struct mem_reader {
     const uint8_t* data;
@@ -56,7 +67,7 @@ static int64_t test_write_cb(void* ctx, const void* buf, size_t num_bytes) {
 }
 
 static void test_metadata_and_options(void) {
-    assert(strcmp(minbit_version_string(), "4.0.0") == 0);
+    assert(strcmp(minbit_version_string(), "4.0.1") == 0);
     assert(minbit_format_version() == 4u);
     assert(minbit_simd_backend() != NULL && strlen(minbit_simd_backend()) > 0);
     assert(strcmp(minbit_status_string(MINBIT_OK), "OK") == 0);
@@ -374,11 +385,118 @@ static void test_v33_ex_api_and_ram_guard(void) {
     printf("[PASS] C11 v3.3 _ex API (max_memory_bytes, monotonic progress callbacks, struct_size guard)\n");
 }
 
+static void test_v4_seekable_dir_and_range_api(void) {
+    const char* dir_path = "minbit_capi_v4_dir";
+    const char* f1_path = "minbit_capi_v4_dir/alpha.txt";
+    const char* f2_path = "minbit_capi_v4_dir/beta.bin";
+    const char* arc_path = "minbit_capi_v4_dir.tar.mbit";
+    const char* full_tar = "minbit_capi_v4_full.tar";
+    const char* rng_file = "minbit_capi_v4_range.bin";
+
+    (void)TEST_MKDIR(dir_path);
+
+    /* Create two files spanning multiple 32 KiB blocks (~120 KiB total TAR) */
+    const size_t n1 = 55000u;
+    const size_t n2 = 60000u;
+    uint8_t* b1 = (uint8_t*)malloc(n1);
+    uint8_t* b2 = (uint8_t*)malloc(n2);
+    assert(b1 != NULL && b2 != NULL);
+    for (size_t i = 0; i < n1; ++i) b1[i] = (uint8_t)('a' + (i % 26u));
+    for (size_t i = 0; i < n2; ++i) b2[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+
+    FILE* fp = fopen(f1_path, "wb");
+    assert(fp != NULL && fwrite(b1, 1, n1, fp) == n1);
+    fclose(fp);
+    fp = fopen(f2_path, "wb");
+    assert(fp != NULL && fwrite(b2, 1, n2, fp) == n2);
+    fclose(fp);
+
+    /* NULL argument guards */
+    assert(minbit_compress_dir_file_ex(NULL, arc_path, NULL, NULL) == MINBIT_ERR_INVALID_ARG);
+    assert(minbit_decompress_range_file(NULL, 0, 10, rng_file, NULL, NULL) == MINBIT_ERR_INVALID_ARG);
+    assert(minbit_decompress_range_alloc(arc_path, 0, 10, NULL, NULL, NULL, NULL) == MINBIT_ERR_INVALID_ARG);
+
+    /* Compress directory into multi-block seekable .tar.mbit with embedded MBX4 TAR index */
+    minbit_compress_options_ex_t copt;
+    minbit_compress_options_ex_init(&copt);
+    copt.level = 0;
+    copt.threads = 2;
+    copt.block_size = 32768u;
+
+    minbit_stats_t cst;
+    assert(minbit_compress_dir_file_ex(dir_path, arc_path, &copt, &cst) == MINBIT_OK);
+    assert(cst.num_blocks >= 3u);
+    assert(cst.original_size > n1 + n2);
+
+    /* Verify trailing 4 bytes of archive equal "MBX4" tail locator magic */
+    fp = fopen(arc_path, "rb");
+    assert(fp != NULL);
+    assert(fseek(fp, -4, SEEK_END) == 0);
+    char magic4[4] = {0, 0, 0, 0};
+    assert(fread(magic4, 1, 4, fp) == 4u);
+    fclose(fp);
+    assert(memcmp(magic4, "MBX4", 4) == 0);
+
+    /* Full decompress to reference TAR buffer */
+    assert(minbit_decompress_file(arc_path, full_tar, NULL, NULL) == MINBIT_OK);
+    uint8_t* ref_tar = (uint8_t*)malloc((size_t)cst.original_size);
+    assert(ref_tar != NULL);
+    fp = fopen(full_tar, "rb");
+    assert(fp != NULL && fread(ref_tar, 1, (size_t)cst.original_size, fp) == (size_t)cst.original_size);
+    fclose(fp);
+
+    /* Random-access range extract into file (decoding strictly fewer than total blocks!) */
+    const uint64_t r_off = 40000u;
+    const uint64_t r_len = 8192u;
+    uint32_t blocks_dec_file = 999u;
+    assert(minbit_decompress_range_file(arc_path, r_off, r_len, rng_file, NULL, &blocks_dec_file) == MINBIT_OK);
+    assert(blocks_dec_file >= 1u && blocks_dec_file < cst.num_blocks);
+
+    uint8_t* got_file = (uint8_t*)malloc((size_t)r_len);
+    assert(got_file != NULL);
+    fp = fopen(rng_file, "rb");
+    assert(fp != NULL && fread(got_file, 1, (size_t)r_len, fp) == (size_t)r_len);
+    fclose(fp);
+    assert(memcmp(got_file, ref_tar + r_off, (size_t)r_len) == 0);
+
+    /* Random-access range extract into library-allocated buffer */
+    uint8_t* got_alloc = NULL;
+    size_t got_alloc_sz = 0;
+    uint32_t blocks_dec_alloc = 999u;
+    assert(minbit_decompress_range_alloc(arc_path, r_off, r_len, &got_alloc, &got_alloc_sz, NULL, &blocks_dec_alloc) == MINBIT_OK);
+    assert(got_alloc != NULL && got_alloc_sz == (size_t)r_len);
+    assert(blocks_dec_alloc == blocks_dec_file);
+    assert(memcmp(got_alloc, ref_tar + r_off, (size_t)r_len) == 0);
+    minbit_free(got_alloc);
+
+    /* Security limits on range extraction: out-of-bounds & max_output_bytes */
+    minbit_decompress_options_ex_t dopt;
+    minbit_decompress_options_ex_init(&dopt);
+    dopt.max_output_bytes = 1024u;
+    assert(minbit_decompress_range_alloc(arc_path, r_off, r_len, &got_alloc, &got_alloc_sz, &dopt, NULL) == MINBIT_ERR_OUTPUT_LIMIT);
+    assert(minbit_decompress_range_alloc(arc_path, cst.original_size + 1u, 16u, &got_alloc, &got_alloc_sz, NULL, NULL) == MINBIT_ERR_CORRUPT_DATA);
+
+    remove(rng_file);
+    remove(full_tar);
+    remove(arc_path);
+    remove(f1_path);
+    remove(f2_path);
+    (void)TEST_RMDIR(dir_path);
+    free(got_file);
+    free(ref_tar);
+    free(b1);
+    free(b2);
+
+    printf("[PASS] C11 v4.0 seekable dir & random-access range API (MBX4 tail, partial block decode=%u/%u)\n",
+           blocks_dec_file, cst.num_blocks);
+}
+
 int main(void) {
     test_metadata_and_options();
     test_buffer_and_alloc_api();
     test_file_and_callback_streaming_api();
     test_v33_ex_api_and_ram_guard();
+    test_v4_seekable_dir_and_range_api();
     printf("ALL MINBIT PURE C11 API TESTS PASSED!\n");
     return 0;
 }

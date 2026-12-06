@@ -37,7 +37,7 @@ uint8_t* alloc_out(const std::vector<uint8_t>& v) noexcept {
 extern "C" {
 
 MINBIT_WASM_EXPORT const char* minbit_wasm_version(void) {
-    return "4.0.0";
+    return "4.0.1";
 }
 
 MINBIT_WASM_EXPORT uint32_t minbit_wasm_format_version(void) {

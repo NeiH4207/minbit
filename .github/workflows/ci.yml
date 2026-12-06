@@ -101,7 +101,7 @@ jobs:
           #include <string.h>
           #include "minbit.h"
           int main(void) {
-              assert(strcmp(minbit_version_string(), "4.0.0") == 0);
+              assert(strcmp(minbit_version_string(), "4.0.1") == 0);
               assert(minbit_system_ram_bytes() > 0);
               const char *msg = "find_package(minbit) consumer OK!";
               uint8_t *c = NULL, *d = NULL;

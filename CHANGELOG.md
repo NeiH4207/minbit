@@ -2,6 +2,18 @@
 
 All notable changes to MinBit are documented in this file.
 
+## [4.0.1] - 2026-12-07
+
+### Multi-Threaded Context-Window Tuning & Preflate Headroom
+- **Preset-Aware Multi-Thread Block Floors** (`src/codec/minbit_codec.hpp`): raised auto multi-thread (`-T0`) minimum block size floors for ratio-focused presets (`512 KiB` at `-1`, `2 MiB` at `-2`, `4 MiB` floor / `8 MiB` ceiling at `-3`) while preserving fast `128 KiB..2 MiB` scaling at `-0`. Prevents medium-sized files from over-splitting into tiny blocks under `-3 -T0`, saving **-170 KB on `silesia/dickens`** and **-152 KB on `silesia/samba`** while lifting full 211.94 MB Silesia `-3 -T0` to **`37,171,820 B` (`1.403 bpb`, -1.94 MB smaller and 1.83× faster than `zpaq -m5`)**!
+- **8 MiB Minimum `max_coded_size` Floor for Auto-Transforms**: allows high-expansion PNG/DOCX/ZIP blocks (e.g., 100–800 KB PNGs unpacking to several MiB of raw scanlines) to Preflate cleanly even under `-T0` small-file clamping while keeping the strict `128 MiB` hard anti-OOM protocol ceiling intact.
+
+### Tests, Reproducible Multi-MB Benchmarks & WASM Playground Polish
+- **Direct Pure C11 v4 API Tests** (`tests/test_c_api.c`): added `test_v4_seekable_dir_and_range_api()` directly testing `minbit_compress_dir_file_ex()`, `MBX4` tail verification, `minbit_decompress_range_file()`, `minbit_decompress_range_alloc()`, partial block decoding (`1/4` blocks), and `max_output_bytes`/bounds guards under `-std=c11 -Werror` and ASan+UBSan.
+- **Reproducible Multi-MB Container Benchmark (`bench/bench_v4_containers.py`) & Unified `README.md` Tables**: updated the full 12/12 Silesia breakdown with measured v4.0.1 numbers, added head-to-head multi-MB `.gz` (-37.8%), `.docx` (-42.2%), `.pdf` (-43.0%), `.zip` (-31.4%), and 720p `.png` (-49.9%) comparisons vs `zstd -22`, `xz -9e`, `zpaq -m5`, and MinBit v3, and documented Preflate/media scope transparently.
+- **WASM Playground Responsive UI Polish (`docs/index.html`)**: crisp 4×1 / 2×2 symmetrical metric grid, single-line scrollable SHA-256 verification box, and richer 320×240 RGB PNG live sample.
+- **100% Bitstream Compatible**: `.mbit` v4 and `--format 3` wire formats are unchanged.
+
 ## [4.0.0] - 2026-12-07
 
 ### `.mbit` v4 Bitstream Format (100% Backward-Compatible with v1/v2/v3)

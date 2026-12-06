@@ -60,7 +60,7 @@ __all__ = [
     "open",
 ]
 
-__version__ = "4.0.0"
+__version__ = "4.0.1"
 MINBIT_FORMAT_VERSION = 4
 MINBIT_MAX_LEVEL = 4
 MINBIT_MIN_BLOCK_SIZE = 32 * 1024
@@ -666,7 +666,7 @@ def _to_stats(st: _CStats) -> Stats:
 
 
 def version() -> str:
-    """Return the native libminbit version string (e.g. '4.0.0')."""
+    """Return the native libminbit version string (e.g. '4.0.1')."""
     return _get_lib().minbit_version_string().decode("ascii")
 
 

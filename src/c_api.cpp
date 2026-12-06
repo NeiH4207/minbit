@@ -348,7 +348,7 @@ uint8_t* alloc_copy(const std::vector<uint8_t>& v) noexcept {
 extern "C" {
 
 MINBIT_API const char* minbit_version_string(void) {
-    return "4.0.0";
+    return "4.0.1";
 }
 
 MINBIT_API uint32_t minbit_format_version(void) {

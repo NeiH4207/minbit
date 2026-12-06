@@ -163,7 +163,8 @@ public:
             } else if (t == 1u) {
                 blk = (lvl >= 3) ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
             } else {
-                blk = (lvl == 0) ? (2ULL * 1024ULL * 1024ULL) : (4ULL * 1024ULL * 1024ULL);
+                blk = (lvl == 0) ? (2ULL * 1024ULL * 1024ULL)
+                                 : ((lvl >= 3) ? (8ULL * 1024ULL * 1024ULL) : (4ULL * 1024ULL * 1024ULL));
             }
         } else {
             blk = std::clamp<uint64_t>(blk, MIN_CONFIG_BLOCK_SIZE, HARD_MAX_BLOCK_SIZE);
@@ -225,9 +226,17 @@ public:
             return HARD_MAX_BLOCK_SIZE;
         }
 
-        const uint32_t mt_cap = (opt.level == 0) ? (2u * 1024u * 1024u) : (4u * 1024u * 1024u);
+        const uint32_t mt_cap =
+            (opt.level == 0) ? (2u * 1024u * 1024u)
+                             : ((opt.level >= 3) ? (8u * 1024u * 1024u) : (4u * 1024u * 1024u));
+        const size_t level_floor =
+            (opt.level == 0) ? opt.min_block_bytes
+                             : ((opt.level == 1) ? (512u * 1024u)
+                                                 : ((opt.level == 2) ? (2u * 1024u * 1024u)
+                                                                     : (4u * 1024u * 1024u)));
         const uint32_t floor_sz = static_cast<uint32_t>(
-            std::clamp<size_t>(opt.min_block_bytes, MIN_CONFIG_BLOCK_SIZE, mt_cap));
+            std::clamp<size_t>(std::max<size_t>(opt.min_block_bytes, level_floor),
+                               MIN_CONFIG_BLOCK_SIZE, mt_cap));
 
         if (opt.known_input_size > 0) {
             // Balance file size evenly across workers while respecting floor and ceiling
@@ -259,7 +268,8 @@ public:
         const uint32_t max_coded_size =
             (out_ver == VERSION && opt.auto_transform)
                 ? static_cast<uint32_t>(std::min<uint64_t>(
-                      HARD_MAX_CODED_SIZE, static_cast<uint64_t>(block_size) * 4ULL))
+                      HARD_MAX_CODED_SIZE,
+                      std::max<uint64_t>(8ULL * 1024ULL * 1024ULL, static_cast<uint64_t>(block_size) * 4ULL)))
                 : block_size;
 
         const bool want_tar_index = (out_ver == VERSION) && !opt.tar_index.empty();

@@ -69,47 +69,48 @@ Download CLI + `libminbit` + `include/minbit.h` directly from [GitHub Releases](
 | **Canterbury** (11 files, `-T1`) | 2,810,784 | 727,952 | 542,710 | 516,140 | 490,662 | 493,168 | 573,140 | 361,685 | 356,001 | **340,898*** (`0.970 bpb`) | — |
 | **Calgary** (18 files, `-T1`) | 3,251,493 | 1,059,877 | 866,501 | 920,849 | 856,672 | 883,896 | 794,683 | 718,141 | 706,403 | **675,768*** (`1.663 bpb`) | — |
 | **enwik8_10m** (10 MB, `-T1`) | 10,000,000 | 3,688,458 | 2,916,026 | 2,793,362 | 2,704,839 | 2,720,264 | 2,370,078 | 2,091,350 | 2,352,061 | 2,077,685 (`1.662 bpb`) | **2,045,519*** (`1.636 bpb`) |
-| **Silesia** (12 files, `-T0`) | 211,938,580 | 67,643,417 | 54,506,769 | 52,363,658 | 49,564,563 | 48,456,100 | 48,035,603 | 39,112,522 | 42,625,116 | **38,673,757*** (`1.460 bpb`) | *webster*: **5,660,825*** |
+| **Silesia** (12 files, `-T0`) | 211,938,580 | 67,643,417 | 54,506,769 | 52,363,658 | 49,564,563 | 48,456,100 | 48,035,603 | 39,112,522 | 41,461,796 | **37,171,820*** (`1.403 bpb`) | *webster*: **5,660,825*** |
 | **enwik8** (100 MB, `-T0`) | 100,000,000 | 36,475,804 | 29,008,758 | 25,272,468 | 25,742,001 | 24,831,656 | 23,626,709 | 19,625,007 | 23,486,750 | 20,291,985 (`1.623 bpb`) | **19,576,877*** (`1.566 bpb`) |
 
-> On full **100 MB `enwik8`**, `minbit -4 -T0` splits into 2 balanced ~50 MB blocks (`0.51 MB/s enc / 0.49 MB/s dec`, ~710 MB RAM/thread) and beats `zpaq -m5` (`19,625,007 B` / `1.5700 bpb`) by **-48,130 B (-0.25%)** and `xz -9e` by **-5.25 MB (-21.16%)**. On **Silesia**, `minbit -4` also beats `zpaq -m5` on `webster` (`5,660,825` vs `5,666,828 B`), giving **11 / 12** head-to-head Silesia file wins over `zpaq -m5`.
+> On **Silesia (211.94 MB)**, **MinBit v4.0.1 `-3 -T0`** achieves **37,171,820 B (`17.54%` / `1.403 bpb`)** at **`0.84 MB/s enc / 0.82 MB/s dec`** — beating **`zpaq -m5`** (`39,112,522 B`, `0.46 MB/s`) by **-1.94 MB (-4.96%)** while running **1.83× faster**, and beating `xz -9e` by **-11.28 MB (-23.3%)** and `zstd --ultra -22` by **-15.19 MB (-29.0%)**. On full **100 MB `enwik8`**, `minbit -4 -T0` achieves **19,576,877 B (`1.566 bpb`)**, beating `zpaq -m5` (`19,625,007 B`).
 
-### 2. Full Silesia Corpus Breakdown (12 Files, 211.94 MB)
+### 2. Full Silesia Corpus Breakdown — MinBit v4.0.1 (12 Files, 211.94 MB)
 
-| File | Original | `zstd -22` | `brotli -11` | `xz -9e` | `7z-PPMd` | `zpaq -m5` | `minbit -0` | `minbit -2` | **`minbit -3`** |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `dickens` | 10,192,446 | 2,849,064 | 2,827,777 | 2,831,220 | 2,334,295 | **2,094,739*** | 2,425,631 | 2,282,800 | 2,191,736 |
-| `mozilla` | 51,220,480 | 14,912,709 | 13,872,265 | 13,376,248 | 15,929,217 | 12,041,051 | 12,936,448 | 11,944,441 | **11,698,763*** |
-| `mr` | 9,970,564 | 3,102,044 | 2,823,136 | 2,751,900 | 2,319,043 | 2,181,306 | 2,142,920 | 2,105,418 | **2,094,950*** |
-| `nci` | 33,553,445 | 1,578,382 | 1,519,768 | 1,449,280 | 1,839,074 | 1,251,105 | 1,343,170 | 1,144,453 | **1,120,622*** |
-| `ooffice` | 6,152,192 | 2,595,234 | 2,478,855 | 2,427,232 | 2,516,423 | 1,766,548 | 1,937,780 | 1,765,172 | **1,655,893*** |
-| `osdb` | 10,085,684 | 3,099,936 | 2,816,278 | 2,844,564 | 2,374,462 | 2,204,737 | 2,363,622 | 2,246,130 | **2,202,031*** |
-| `reymont` | 6,627,202 | 1,348,572 | 1,332,158 | 1,315,600 | 1,020,200 | 956,497 | 1,038,495 | 957,661 | **915,617*** |
-| `samba` | 21,606,400 | 3,865,315 | 3,766,340 | 3,739,532 | 3,784,047 | 3,053,816 | 3,373,314 | 3,107,649 | **2,988,481*** |
-| `sao` | 7,251,944 | 5,000,573 | 4,586,092 | 4,425,672 | 4,783,825 | 3,899,253 | 3,963,598 | 3,826,663 | **3,801,162*** |
-| `webster` | 41,458,703 | 8,430,464 | 8,428,575 | 8,368,680 | 6,904,476 | **5,666,828*** | 7,123,062 | 6,455,064 | 6,083,394 |
-| `x-ray` | 8,474,240 | 5,129,825 | 4,682,753 | 4,491,272 | 3,850,892 | 3,669,697 | 3,655,513 | 3,628,834 | **3,625,896*** |
-| `xml` | 5,345,280 | 451,540 | 430,566 | 434,900 | 379,649 | 326,945 | 321,563 | 300,645 | **295,212*** |
-| **TOTAL** | **211,938,580** | 52,363,658 | 49,564,563 | 48,456,100 | 48,035,603 | 39,112,522 | 42,625,116 | 39,764,930 | **38,673,757*** |
-| **Ratio / bpb** | `100% / 8.00` | `24.71% / 1.98` | `23.39% / 1.87` | `22.86% / 1.83` | `22.66% / 1.81` | `18.45% / 1.48` | `20.11% / 1.61` | `18.76% / 1.50` | **`18.25% / 1.46`** |
-| **Enc / Dec MB/s** | — | `2.51 / 573.1` *(1T)* | `0.73 / 268.2` *(1T)* | `2.61 / 112.7` *(1T)* | `9.70 / 8.67` *(1T)* | `0.46 / 0.45` *(MT)* | **`2.40 / 2.11`** *(12T)* | `0.90 / 0.87` *(12T)* | `0.56 / 0.54` *(12T)* |
+| File | Original | `zstd -22` | `brotli -11` | `xz -9e` | `7z-PPMd` | `zpaq -m5` | `minbit v4 -0` | **`minbit v4 -3`** | Active v4 Pipeline |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `dickens` | 10,192,446 | 2,849,064 | 2,827,777 | 2,831,220 | 2,334,295 | **2,094,739*** | 2,486,527 | 2,217,453 *(T1: 2,145,834)* | `wrt-lite` |
+| `mozilla` | 51,220,480 | 14,912,709 | 13,872,265 | 13,376,248 | 15,929,217 | 12,041,051 | 11,286,372 | **10,031,965*** | `preflate` (2,310 ZIPs + 49 PNGs) |
+| `mr` | 9,970,564 | 3,102,044 | 2,823,136 | 2,751,900 | 2,319,043 | 2,181,306 | 2,158,323 | **2,100,763*** | 16-bit/2D NLMS |
+| `nci` | 33,553,445 | 1,578,382 | 1,519,768 | 1,449,280 | 1,839,074 | 1,251,105 | 1,363,289 | **1,142,874*** | Context Mixing |
+| `ooffice` | 6,152,192 | 2,595,234 | 2,478,855 | 2,427,232 | 2,516,423 | 1,766,548 | 2,194,997 | **1,655,904*** | `bcj-x86` |
+| `osdb` | 10,085,684 | 3,099,936 | 2,816,278 | 2,844,564 | 2,374,462 | **2,204,737*** | 2,461,000 | 2,228,395 *(T1: 2,202,031)* | Record + CM |
+| `reymont` | 6,627,202 | 1,348,572 | 1,332,158 | 1,315,600 | 1,020,200 | 956,497 | 1,089,573 | **915,621*** | Context Mixing |
+| `samba` | 21,606,400 | 3,865,315 | 3,766,340 | 3,739,532 | 3,784,047 | 3,053,816 | 3,173,039 | **2,803,008*** | `preflate` (161 Zlib streams) |
+| `sao` | 7,251,944 | 5,000,573 | 4,586,092 | 4,425,672 | 4,783,825 | 3,899,253 | 4,010,825 | **3,801,166*** | Record + CM |
+| `webster` | 41,458,703 | 8,430,464 | 8,428,575 | 8,368,680 | 6,904,476 | **5,666,828*** | 7,216,567 | 6,353,837 *(-4: 5,660,825)* | `wrt-lite` |
+| `x-ray` | 8,474,240 | 5,129,825 | 4,682,753 | 4,491,272 | 3,850,892 | 3,669,697 | 3,663,853 | **3,627,151*** | 16-bit/2D NLMS |
+| `xml` | 5,345,280 | 451,540 | 430,566 | 434,900 | 379,649 | 326,945 | 357,431 | **293,683*** | `wrt-lite` |
+| **TOTAL** | **211,938,580** | 52,363,658 | 49,564,563 | 48,456,100 | 48,035,603 | 39,112,522 | 41,461,796 | **37,171,820*** | — |
+| **Ratio / bpb** | `100% / 8.00` | `24.71% / 1.98` | `23.39% / 1.87` | `22.86% / 1.83` | `22.66% / 1.81` | `18.45% / 1.48` | `19.56% / 1.565` | **`17.54% / 1.403`** | — |
+| **Enc / Dec MB/s** | — | `2.51 / 573.1` *(1T)* | `0.73 / 268.2` *(1T)* | `2.61 / 112.7` *(1T)* | `9.70 / 8.67` *(1T)* | `0.46 / 0.45` *(MT)* | **`3.97 / 3.77`** *(12T)* | **`0.84 / 0.82`** *(MT)* | — |
 
-> **MinBit v4.0 Leap (Preflate + WRT-lite)** — Measured on Apple M4 Pro (100% SHA-256 bit-exact verified):
->
-> | Workload | Original | MinBit v3 | **MinBit v4.0** | Delta vs v3 | Active v4 Pipeline |
-> |---|---:|---:|---:|---:|---|
-> | **Real Chrome PNG screenshot** | 154,060 B | 144,766 B | **65,212 B** | **-55.0%** | `preflate` (PNG Unfilter + SubGreen) |
-> | **OOXML Document (`.docx`)** | 9,253 B | 2,369 B | **1,000 B** | **-57.8%** | `preflate -> wrt-lite` |
-> | **PDF (`/FlateDecode`)** | 5,712 B | 1,387 B | **592 B** | **-57.3%** | `preflate` (Zlib/PDF) |
-> | **GZIP archive (`gzip -9`)** | 18,938 B | 18,346 B | **6,918 B** | **-62.3%** | `preflate -> wrt-lite` |
-> | **`silesia/mozilla` (`-3 -T0`)** | 51,220,480 B | 11,698,763 B | **10,009,896 B** (`1.563 bpb`) | **-1.69 MB (-14.4%)** | `preflate` (2,310 ZIPs + 49 PNGs) |
-> | **`silesia/mozilla` (`-0 -T0`)** | 51,220,480 B | 12,936,448 B | **11,286,372 B** (`1.763 bpb`) | **-1.65 MB (-12.8%)** | `preflate` *(beats `zpaq -m5` at `-0`!)* |
-> | **`silesia/dickens` (`-3 -T1`)** | 10,192,446 B | 2,191,736 B | **2,145,834 B** (`1.684 bpb`) | **-45.9 KB (1.50× faster)** | `wrt-lite` |
-> | **Full Silesia 212 MB (`-0 -T0`)** | 211,938,580 B | 42,625,116 B (`2.40 MB/s`) | **41,461,796 B** (**`3.97 MB/s`**) | **-1.16 MB (+65% faster)** | `preflate` + `wrt-lite` + `bcj-x86` |
+### 3. Reproducible Multi-MB Pre-Compressed Container Benchmark (`python3 bench/bench_v4_containers.py`)
 
-> **Honest Positioning & Trade-Offs**:
-> - **vs. LZ77/LZMA codecs (`zstd`, `brotli`, `xz`)**: Context mixing decoders are symmetric with their encoders (`~2.1–4.3 MB/s` multi-core on `-0`, `~0.5–1.6 MB/s` on `-2/-3`; single-thread `-0` is `~0.4–0.6 MB/s`), unlike LZ decoders (`110–660 MB/s`). Throughput numbers in the table above explicitly note thread counts (`1T` vs `MT`/`12T`). Choose LZ codecs for latency-critical hot reads; choose MinBit when **minimizing storage/bandwidth bytes** matters most (archival, medical/scientific datasets, release payloads, cold backups).
-> - **vs. extreme research CM/neural compressors (`paq8px`, `cmix`, `nncp`)**: Specialized multi-GB / multi-hour engines with format-specific preprocessors (JPEG/PDF/DEFLATE/EXE parsers) achieve even higher ratios on Hutter Prize / Silesia, at the cost of much higher RAM, slower speed, and non-embeddable complexity. MinBit targets the practical **embeddable library sweet spot**: zero dependencies, stable C11 ABI + Python wheels, bounded-RAM streaming, multi-core parallelism, and a single general-purpose engine beating `zpaq -m5` across all 5 standard corpora.
+> Standard compressors (`zstd -22`, `xz -9e`, `zpaq -m5`, and MinBit v3) achieve **~0% reduction** on already-DEFLATE-compressed files. MinBit v4's zero-dependency **Preflate** engine unpacks and recompresses them with **100% SHA-256 bit-exact container reconstruction**:
+
+| Workload | Original | `zstd -22` | `xz -9e` | `zpaq -m5` | MinBit v3 | **MinBit v4 `-2`** | **Delta vs Orig** | Pipeline |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`dickens.txt.gz`** (`gzip -9`) | 3,854,747 B | 3,854,847 B | 3,855,000 B | 3,857,395 B | 3,854,793 B | **2,395,901 B** | **-37.8%** | `preflate -> wrt-lite` |
+| **`report.docx`** (OOXML ZIP) | 2,079,469 B | 2,079,527 B | 2,079,632 B | 2,080,965 B | 2,079,515 B | **1,202,422 B** | **-42.2%** | `preflate -> wrt-lite` |
+| **`manual.pdf`** (`/FlateDecode`) | 1,849,174 B | 1,849,229 B | 1,849,324 B | 1,849,505 B | 1,849,220 B | **1,054,602 B** | **-43.0%** | `preflate` |
+| **`bundle.zip`** (XML + source ZIP) | 2,563,605 B | 2,560,108 B | 2,561,196 B | 2,561,582 B | 2,561,823 B | **1,759,608 B** | **-31.4%** | `preflate` |
+| **`shaded_720p.png`** (24-bit RGB) | 767,634 B | 766,319 B | 765,664 B | 751,540 B | 749,481 B | **384,581 B** | **-49.9%** | `preflate` (Unfilter+SubGreen) |
+| **Real Chrome UI screenshot `.png`** | 154,060 B | 148,663 B | 149,284 B | 147,098 B | 144,766 B | **65,212 B** | **-57.7%** | `preflate` (Unfilter+SubGreen) |
+
+> **Honest Positioning & Known Limits**:
+> - **vs. LZ77/LZMA codecs (`zstd`, `brotli`, `xz`)**: Context mixing decoders are symmetric with their encoders (`~3.8 MB/s` multi-core on `-0`, `~0.8 MB/s` on `-3`; single-thread `-0` is `~0.4–0.6 MB/s`), unlike LZ decoders (`110–660 MB/s`). Choose LZ codecs for latency-critical hot reads; choose MinBit when **minimizing storage/bandwidth bytes** matters most (archival, medical/scientific datasets, release payloads, PNG/DOCX/PDF/ZIP bundles, cold backups).
+> - **Preflate & Media Scope**: MinBit's zero-dependency Preflate targets standard `zlib`/`gzip`/Chrome/Office/PDF/Java/Python DEFLATE streams (~95% of real-world PNG/ZIP/DOCX/PDF/GZIP files) and 8-bit non-interlaced PNGs. Streams pre-optimized with non-zlib brute-force encoders (`zopfli`/`oxipng`/`libdeflate`) or non-DEFLATE formats (**JPEG**, **WebP**, **MP4**, encrypted archives) safely bypass Preflate via the mandatory residual & `Verify-Before-Commit` gate (zero corruption, automatic `RAW` fallback on incompressible media).
+> - **vs. extreme research CM/neural compressors (`paq8px`, `cmix`, `nncp`)**: Specialized multi-GB / multi-hour engines with JPEG/audio/executable models achieve even higher ratios on Hutter Prize / Silesia, at the cost of much higher RAM, slower speed, and non-embeddable complexity. MinBit targets the practical **embeddable library sweet spot**: zero dependencies, stable C11 ABI + Python wheels + WebAssembly SIMD128, bounded-RAM streaming, multi-core parallelism, and a single general-purpose engine beating `zpaq -m5` across all 5 standard corpora.
 
 ---
 
