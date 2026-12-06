@@ -172,13 +172,11 @@ public:
         const uint32_t col_b = record_.col_bucket(match_.pos());
         const uint32_t lcol_b = word_.line_col_bucket();
 
-        LogisticMixer::predict_4(
+        LogisticMixer::predict_7(
             mix0_, c0_,
             mix1_, b1_,
             mix2_, (mlen_b << 6) | (cls1 << 3) | static_cast<uint32_t>(bit_pos_),
             mix3_, (cls2 << 6) | (cls1 << 3) | static_cast<uint32_t>(bit_pos_),
-            s1_feat_.data());
-        LogisticMixer::predict_3(
             mix4_, (o0_cls << 5) | (o1_cls << 2) | static_cast<uint32_t>(bit_pos_ >> 1),
             mix5_, (col_b << 6) | (lcol_b << 3) | static_cast<uint32_t>(bit_pos_),
             mix6_, static_cast<uint32_t>(bit_pos_),
@@ -248,8 +246,7 @@ public:
         apm4_.update(y);
 
         LogisticMixer::update_3(meta_a_, meta_b_, meta_c_, s2_feat_.data(), y);
-        LogisticMixer::update_4(mix0_, mix1_, mix2_, mix3_, s1_feat_.data(), y);
-        LogisticMixer::update_3(mix4_, mix5_, mix6_, s1_feat_.data(), y);
+        LogisticMixer::update_7(mix0_, mix1_, mix2_, mix3_, mix4_, mix5_, mix6_, s1_feat_.data(), y);
 
         const uint32_t next_c0 = (static_cast<uint32_t>(c0_) << 1) | static_cast<uint32_t>(y);
         const uint8_t completed_byte = static_cast<uint8_t>(next_c0 & 0xFFu);

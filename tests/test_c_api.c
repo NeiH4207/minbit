@@ -56,7 +56,7 @@ static int64_t test_write_cb(void* ctx, const void* buf, size_t num_bytes) {
 }
 
 static void test_metadata_and_options(void) {
-    assert(strcmp(minbit_version_string(), "3.2.0") == 0);
+    assert(strcmp(minbit_version_string(), "3.3.0") == 0);
     assert(minbit_format_version() == 3u);
     assert(minbit_simd_backend() != NULL && strlen(minbit_simd_backend()) > 0);
     assert(strcmp(minbit_status_string(MINBIT_OK), "OK") == 0);
@@ -276,10 +276,109 @@ static void test_file_and_callback_streaming_api(void) {
     printf("[PASS] C11 file API (compress/verify/decompress) & callback streaming API\n");
 }
 
+typedef struct prog_rec {
+    uint64_t calls;
+    uint64_t last_done;
+    uint64_t last_total;
+} prog_rec_t;
+
+static void test_prog_cb(void* ctx, uint64_t done_bytes, uint64_t total_hint) {
+    prog_rec_t* r = (prog_rec_t*)ctx;
+    assert(done_bytes >= r->last_done);
+    r->calls++;
+    r->last_done = done_bytes;
+    r->last_total = total_hint;
+}
+
+static void test_v33_ex_api_and_ram_guard(void) {
+    /* 1. RAM detection & safe thread scaling */
+    uint64_t ram = minbit_system_ram_bytes();
+    assert(ram >= 64ULL * 1024ULL * 1024ULL);
+    assert(minbit_safe_threads(8, 4, 1500ULL * 1024ULL * 1024ULL, 0u) == 1u);
+    assert(minbit_safe_threads(8, 4, 2000ULL * 1024ULL * 1024ULL, 0u) == 2u);
+
+    /* 2. Extended file & stream API with progress callback & max_memory_bytes */
+    const size_t n = 140000u;
+    uint8_t* src = (uint8_t*)malloc(n);
+    assert(src != NULL);
+    for (size_t i = 0; i < n; ++i) {
+        src[i] = (uint8_t)(((i * 11u) ^ (i >> 4)) & 0x3Fu) + 40u;
+    }
+
+    const char* f_raw = "minbit_capi_ex_raw.bin";
+    const char* f_arc = "minbit_capi_ex.mbit";
+    const char* f_out = "minbit_capi_ex_out.bin";
+    FILE* fp = fopen(f_raw, "wb");
+    assert(fp != NULL && fwrite(src, 1, n, fp) == n);
+    fclose(fp);
+
+    /* Invalid struct_size must be rejected cleanly */
+    minbit_compress_options_ex_t bad_opt;
+    minbit_compress_options_ex_init(&bad_opt);
+    bad_opt.struct_size = 4u;
+    assert(minbit_compress_file_ex(f_raw, f_arc, &bad_opt, NULL) == MINBIT_ERR_INVALID_ARG);
+
+    minbit_compress_options_ex_t copt;
+    minbit_compress_options_ex_init(&copt);
+    copt.level = 0;
+    copt.threads = 4;
+    copt.block_size = 32768u;
+    copt.max_memory_bytes = 512ULL * 1024ULL * 1024ULL;
+    prog_rec_t enc_prog = {0, 0, 0};
+    copt.progress_fn = test_prog_cb;
+    copt.progress_ctx = &enc_prog;
+
+    minbit_stats_t cst;
+    assert(minbit_compress_file_ex(f_raw, f_arc, &copt, &cst) == MINBIT_OK);
+    assert(cst.original_size == n && enc_prog.calls >= 1u);
+    assert(enc_prog.last_done == n && enc_prog.last_total == n);
+
+    minbit_decompress_options_ex_t dopt;
+    minbit_decompress_options_ex_init(&dopt);
+    dopt.threads = 4;
+    dopt.max_memory_bytes = 512ULL * 1024ULL * 1024ULL;
+    prog_rec_t ver_prog = {0, 0, 0};
+    dopt.progress_fn = test_prog_cb;
+    dopt.progress_ctx = &ver_prog;
+    assert(minbit_verify_file_ex(f_arc, &dopt, NULL) == MINBIT_OK);
+    assert(ver_prog.calls >= 1u && ver_prog.last_done == n);
+
+    prog_rec_t dec_prog = {0, 0, 0};
+    dopt.progress_ctx = &dec_prog;
+    assert(minbit_decompress_file_ex(f_arc, f_out, &dopt, NULL) == MINBIT_OK);
+    assert(dec_prog.calls >= 1u && dec_prog.last_done == n);
+
+    /* Also exercise stream_cb_ex round-trip */
+    mem_reader_t mr = {src, n, 0, 256u, -1};
+    mem_writer_t mw = {NULL, 0, 0, -1};
+    prog_rec_t cb_enc_p = {0, 0, 0};
+    copt.progress_ctx = &cb_enc_p;
+    assert(minbit_compress_stream_cb_ex(test_read_cb, &mr, test_write_cb, &mw, &copt, NULL) == MINBIT_OK);
+    assert(cb_enc_p.calls >= 1u && cb_enc_p.last_done == n);
+
+    mem_reader_t dmr = {mw.data, mw.size, 0, 256u, -1};
+    mem_writer_t dmw = {NULL, 0, 0, -1};
+    prog_rec_t cb_dec_p = {0, 0, 0};
+    dopt.progress_ctx = &cb_dec_p;
+    assert(minbit_decompress_stream_cb_ex(test_read_cb, &dmr, test_write_cb, &dmw, &dopt, NULL) == MINBIT_OK);
+    assert(dmw.size == n && memcmp(src, dmw.data, n) == 0);
+    assert(cb_dec_p.calls >= 1u && cb_dec_p.last_done == n);
+
+    remove(f_raw);
+    remove(f_arc);
+    remove(f_out);
+    free(mw.data);
+    free(dmw.data);
+    free(src);
+
+    printf("[PASS] C11 v3.3 _ex API (max_memory_bytes, monotonic progress callbacks, struct_size guard)\n");
+}
+
 int main(void) {
     test_metadata_and_options();
     test_buffer_and_alloc_api();
     test_file_and_callback_streaming_api();
+    test_v33_ex_api_and_ram_guard();
     printf("ALL MINBIT PURE C11 API TESTS PASSED!\n");
     return 0;
 }

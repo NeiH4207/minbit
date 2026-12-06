@@ -126,7 +126,7 @@ const char* transform_name(minbit::TransformId tid) {
 
 void print_usage() {
     std::cerr
-        << "MinBit v3.2.0 — Cross-Platform Streaming Minimum-Bit Lossless Compressor ["
+        << "MinBit v3.3.0 — Cross-Platform Streaming Minimum-Bit Lossless Compressor ["
         << minbit::active_simd_name() << ", " << minbit::MinBitCodec::resolve_threads(0)
         << " HW threads]\n"
         << "Usage:\n"
@@ -170,7 +170,7 @@ int main(int argc, char** argv) {
 
     std::string cmd = argv[1];
     if (cmd == "-V" || cmd == "--version" || cmd == "version") {
-        std::cout << "minbit 3.2.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
+        std::cout << "minbit 3.3.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
                   << ", simd=" << minbit::active_simd_name() << ")\n";
         return 0;
     }

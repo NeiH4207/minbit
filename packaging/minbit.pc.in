@@ -1,0 +1,12 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@MINBIT_PC_LIBDIR@
+includedir=@MINBIT_PC_INCLUDEDIR@
+
+Name: minbit
+Description: Cross-platform minimum-bit lossless compression library (Bitwise Context Mixing, format v3)
+Version: @PROJECT_VERSION@
+URL: https://github.com/NeiH4207/minbit
+Libs: -L${libdir} -lminbit
+Libs.private: @MINBIT_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}

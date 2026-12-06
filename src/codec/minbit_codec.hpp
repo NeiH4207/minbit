@@ -127,7 +127,36 @@ public:
         }
     }
 
-    static uint32_t resolve_safe_threads(int req, int level, uint64_t max_memory_bytes) noexcept {
+    // Estimate peak working-set RAM including both per-worker predictor state and
+    // bounded-window `(threads + 2)` in-flight raw + compressed block buffers.
+    static uint64_t estimated_total_ram(uint32_t threads,
+                                        int level,
+                                        size_t block_size_hint = 0) noexcept {
+        const int lvl = std::clamp(level, 0, MAX_LEVEL);
+        const uint32_t t = std::max<uint32_t>(1u, threads);
+        const uint64_t pred_ram = static_cast<uint64_t>(t) * estimated_ram_per_thread(lvl);
+        uint64_t blk = block_size_hint;
+        if (blk == 0u) {
+            if (lvl >= 4) {
+                blk = HARD_MAX_BLOCK_SIZE;
+            } else if (t == 1u) {
+                blk = (lvl >= 3) ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
+            } else {
+                blk = (lvl == 0) ? (2ULL * 1024ULL * 1024ULL) : (4ULL * 1024ULL * 1024ULL);
+            }
+        } else {
+            blk = std::clamp<uint64_t>(blk, MIN_CONFIG_BLOCK_SIZE, HARD_MAX_BLOCK_SIZE);
+        }
+        // Each in-flight slot holds raw + compressed payload (~1.5x block_size).
+        const uint64_t slots = (t <= 1u) ? 1ULL : (static_cast<uint64_t>(t) + 2ULL);
+        const uint64_t inflight_ram = slots * (blk + blk / 2ULL);
+        return pred_ram + inflight_ram;
+    }
+
+    static uint32_t resolve_safe_threads(int req,
+                                         int level,
+                                         uint64_t max_memory_bytes,
+                                         size_t block_size_hint = 0) noexcept {
         uint32_t t = resolve_threads(req);
         if (t <= 1u) return 1u;
         uint64_t budget = max_memory_bytes;
@@ -138,9 +167,9 @@ public:
             }
         }
         if (budget > 0u) {
-            const uint64_t per_thr = estimated_ram_per_thread(level);
-            const uint32_t safe = static_cast<uint32_t>(std::max<uint64_t>(1u, budget / per_thr));
-            if (t > safe) t = safe;
+            while (t > 1u && estimated_total_ram(t, level, block_size_hint) > budget) {
+                --t;
+            }
         }
         return t;
     }
@@ -203,7 +232,7 @@ public:
                                 CompressStats* stats = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
         const int level = std::clamp(opt.level, 0, MAX_LEVEL);
-        const uint32_t threads = resolve_safe_threads(opt.threads, level, opt.max_memory_bytes);
+        const uint32_t threads = resolve_safe_threads(opt.threads, level, opt.max_memory_bytes, opt.block_size);
         const uint32_t block_size = choose_block_size(opt, threads);
 
         // Emit 12-byte v3 stream header
@@ -564,7 +593,7 @@ public:
             throw std::runtime_error("minbit: invalid max_block_size in header (anti-OOM guard)");
         }
 
-        const uint32_t threads = resolve_safe_threads(dopt.threads, level, dopt.max_memory_bytes);
+        const uint32_t threads = resolve_safe_threads(dopt.threads, level, dopt.max_memory_bytes, max_block_size);
         uint64_t comp_bytes_read = HEADER_SIZE_V3;
         uint64_t emitted_raw = 0;
         uint64_t scheduled_raw = 0;

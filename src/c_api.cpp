@@ -6,6 +6,8 @@
 #include <fstream>
 #include <istream>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <ostream>
 #include <stdexcept>
@@ -73,6 +75,67 @@ minbit::DecompressOptions to_cpp_decompress_opt(const minbit_decompress_options_
     out.max_output_bytes = opt->max_output_bytes;
     out.reject_trailing_bytes = (opt->reject_trailing_bytes != 0);
     return out;
+}
+
+// Serializes multi-threaded C/Python progress callbacks and guarantees strictly monotonic `done_bytes`.
+struct ProgressBridge {
+    minbit_progress_fn fn;
+    void* ctx;
+    std::mutex mtx;
+    uint64_t max_done = 0;
+
+    ProgressBridge(minbit_progress_fn f, void* c) : fn(f), ctx(c) {}
+
+    void report(uint64_t done, uint64_t total_hint) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (done < max_done) done = max_done;
+        else max_done = done;
+        fn(ctx, done, total_hint);
+    }
+};
+
+bool to_cpp_compress_opt_ex(const minbit_compress_options_ex_t* opt,
+                            uint64_t known_size,
+                            minbit::CompressOptions& out,
+                            std::shared_ptr<ProgressBridge>& bridge) {
+    out = minbit::CompressOptions{};
+    out.known_input_size = known_size;
+    if (!opt) return true;
+    if (opt->struct_size != sizeof(minbit_compress_options_ex_t)) {
+        set_error("invalid minbit_compress_options_ex_t::struct_size (call minbit_compress_options_ex_init)");
+        return false;
+    }
+    out.level = std::clamp(opt->level, 0, minbit::MinBitCodec::MAX_LEVEL);
+    out.threads = opt->threads;
+    out.block_size = opt->block_size;
+    out.auto_transform = (opt->auto_transform != 0);
+    out.allow_raw_fallback = (opt->allow_raw_fallback != 0);
+    out.max_memory_bytes = opt->max_memory_bytes;
+    if (opt->progress_fn) {
+        bridge = std::make_shared<ProgressBridge>(opt->progress_fn, opt->progress_ctx);
+        out.on_progress = [bridge](uint64_t done, uint64_t tot) { bridge->report(done, tot); };
+    }
+    return true;
+}
+
+bool to_cpp_decompress_opt_ex(const minbit_decompress_options_ex_t* opt,
+                              minbit::DecompressOptions& out,
+                              std::shared_ptr<ProgressBridge>& bridge) {
+    out = minbit::DecompressOptions{};
+    if (!opt) return true;
+    if (opt->struct_size != sizeof(minbit_decompress_options_ex_t)) {
+        set_error("invalid minbit_decompress_options_ex_t::struct_size (call minbit_decompress_options_ex_init)");
+        return false;
+    }
+    out.threads = opt->threads;
+    out.max_output_bytes = opt->max_output_bytes;
+    out.reject_trailing_bytes = (opt->reject_trailing_bytes != 0);
+    out.max_memory_bytes = opt->max_memory_bytes;
+    if (opt->progress_fn) {
+        bridge = std::make_shared<ProgressBridge>(opt->progress_fn, opt->progress_ctx);
+        out.on_progress = [bridge](uint64_t done, uint64_t tot) { bridge->report(done, tot); };
+    }
+    return true;
 }
 
 void fill_c_stats(minbit_stats_t* dst, const minbit::CompressStats& s) noexcept {
@@ -284,7 +347,7 @@ uint8_t* alloc_copy(const std::vector<uint8_t>& v) noexcept {
 extern "C" {
 
 MINBIT_API const char* minbit_version_string(void) {
-    return "3.2.0";
+    return "3.3.0";
 }
 
 MINBIT_API uint32_t minbit_format_version(void) {
@@ -313,6 +376,18 @@ MINBIT_API const char* minbit_last_error(void) {
     return g_last_error.c_str();
 }
 
+MINBIT_API uint64_t minbit_system_ram_bytes(void) {
+    return minbit::detect_system_ram_bytes();
+}
+
+MINBIT_API uint32_t minbit_safe_threads(int req_threads,
+                                        int level,
+                                        uint64_t max_memory_bytes,
+                                        uint32_t block_size_hint) {
+    return minbit::MinBitCodec::resolve_safe_threads(
+        req_threads, level, max_memory_bytes, block_size_hint);
+}
+
 MINBIT_API void minbit_compress_options_init(minbit_compress_options_t* opt) {
     if (!opt) return;
     opt->level = 2;
@@ -327,6 +402,32 @@ MINBIT_API void minbit_decompress_options_init(minbit_decompress_options_t* opt)
     opt->threads = 0;
     opt->max_output_bytes = 0;
     opt->reject_trailing_bytes = 1;
+}
+
+MINBIT_API void minbit_compress_options_ex_init(minbit_compress_options_ex_t* opt) {
+    if (!opt) return;
+    std::memset(opt, 0, sizeof(*opt));
+    opt->struct_size = sizeof(*opt);
+    opt->level = 2;
+    opt->threads = 1;
+    opt->block_size = 0;
+    opt->auto_transform = 1;
+    opt->allow_raw_fallback = 1;
+    opt->max_memory_bytes = 0;
+    opt->progress_fn = nullptr;
+    opt->progress_ctx = nullptr;
+}
+
+MINBIT_API void minbit_decompress_options_ex_init(minbit_decompress_options_ex_t* opt) {
+    if (!opt) return;
+    std::memset(opt, 0, sizeof(*opt));
+    opt->struct_size = sizeof(*opt);
+    opt->threads = 0;
+    opt->max_output_bytes = 0;
+    opt->reject_trailing_bytes = 1;
+    opt->max_memory_bytes = 0;
+    opt->progress_fn = nullptr;
+    opt->progress_ctx = nullptr;
 }
 
 MINBIT_API minbit_status_t minbit_inspect_header(const void* data,
@@ -807,6 +908,229 @@ MINBIT_API minbit_status_t minbit_decompress_stream_cb(minbit_read_fn read_fn,
         return classify_exception(ex);
     } catch (...) {
         set_error("minbit_decompress_stream_cb: unknown internal exception");
+        return MINBIT_ERR_INTERNAL;
+    }
+}
+
+MINBIT_API minbit_status_t minbit_compress_file_ex(const char* src_path,
+                                                   const char* dst_path,
+                                                   const minbit_compress_options_ex_t* opt,
+                                                   minbit_stats_t* out_stats) {
+    clear_error();
+    if (!src_path || !dst_path) {
+        set_error("minbit_compress_file_ex: NULL path argument");
+        return MINBIT_ERR_INVALID_ARG;
+    }
+    try {
+        minbit::CompressOptions copt;
+        std::shared_ptr<ProgressBridge> bridge;
+        if (!to_cpp_compress_opt_ex(opt, 0, copt, bridge)) {
+            return MINBIT_ERR_INVALID_ARG;
+        }
+        std::ifstream fin(src_path, std::ios::binary);
+        if (!fin) {
+            set_error("minbit_compress_file_ex: cannot open source file");
+            return MINBIT_ERR_IO;
+        }
+        uint64_t fsz = 0;
+        fin.seekg(0, std::ios::end);
+        const auto endp = fin.tellg();
+        if (endp >= 0) fsz = static_cast<uint64_t>(endp);
+        fin.seekg(0, std::ios::beg);
+        copt.known_input_size = fsz;
+
+        std::ofstream fout(dst_path, std::ios::binary | std::ios::trunc);
+        if (!fout) {
+            set_error("minbit_compress_file_ex: cannot open destination file");
+            return MINBIT_ERR_IO;
+        }
+
+        minbit::CompressStats st;
+        minbit::MinBitCodec::compress_stream(fin, fout, copt, &st);
+        fill_c_stats(out_stats, st);
+        return MINBIT_OK;
+    } catch (const std::bad_alloc&) {
+        set_error("minbit_compress_file_ex: out of memory");
+        return MINBIT_ERR_OUT_OF_MEMORY;
+    } catch (const std::exception& ex) {
+        return classify_exception(ex);
+    } catch (...) {
+        set_error("minbit_compress_file_ex: unknown internal exception");
+        return MINBIT_ERR_INTERNAL;
+    }
+}
+
+MINBIT_API minbit_status_t minbit_decompress_file_ex(const char* src_path,
+                                                     const char* dst_path,
+                                                     const minbit_decompress_options_ex_t* opt,
+                                                     minbit_stats_t* out_stats) {
+    clear_error();
+    if (!src_path || !dst_path) {
+        set_error("minbit_decompress_file_ex: NULL path argument");
+        return MINBIT_ERR_INVALID_ARG;
+    }
+    try {
+        minbit::DecompressOptions dopt;
+        std::shared_ptr<ProgressBridge> bridge;
+        if (!to_cpp_decompress_opt_ex(opt, dopt, bridge)) {
+            return MINBIT_ERR_INVALID_ARG;
+        }
+        std::ifstream fin(src_path, std::ios::binary);
+        if (!fin) {
+            set_error("minbit_decompress_file_ex: cannot open source archive");
+            return MINBIT_ERR_IO;
+        }
+        std::ofstream fout(dst_path, std::ios::binary | std::ios::trunc);
+        if (!fout) {
+            set_error("minbit_decompress_file_ex: cannot open destination file");
+            return MINBIT_ERR_IO;
+        }
+
+        minbit::DecompressStats st;
+        minbit::MinBitCodec::decompress_stream(fin, fout, dopt, &st);
+        fill_c_stats(out_stats, st);
+        return MINBIT_OK;
+    } catch (const std::bad_alloc&) {
+        set_error("minbit_decompress_file_ex: out of memory");
+        return MINBIT_ERR_OUT_OF_MEMORY;
+    } catch (const std::exception& ex) {
+        return classify_exception(ex);
+    } catch (...) {
+        set_error("minbit_decompress_file_ex: unknown internal exception");
+        return MINBIT_ERR_INTERNAL;
+    }
+}
+
+MINBIT_API minbit_status_t minbit_verify_file_ex(const char* src_path,
+                                                 const minbit_decompress_options_ex_t* opt,
+                                                 minbit_stats_t* out_stats) {
+    clear_error();
+    if (!src_path) {
+        set_error("minbit_verify_file_ex: NULL path argument");
+        return MINBIT_ERR_INVALID_ARG;
+    }
+    try {
+        minbit::DecompressOptions dopt;
+        std::shared_ptr<ProgressBridge> bridge;
+        if (!to_cpp_decompress_opt_ex(opt, dopt, bridge)) {
+            return MINBIT_ERR_INVALID_ARG;
+        }
+        std::ifstream fin(src_path, std::ios::binary);
+        if (!fin) {
+            set_error("minbit_verify_file_ex: cannot open source archive");
+            return MINBIT_ERR_IO;
+        }
+        NullOutBuf nbuf;
+        std::ostream nout(&nbuf);
+        minbit::DecompressStats st;
+        minbit::MinBitCodec::decompress_stream(fin, nout, dopt, &st);
+        fill_c_stats(out_stats, st);
+        return MINBIT_OK;
+    } catch (const std::bad_alloc&) {
+        set_error("minbit_verify_file_ex: out of memory");
+        return MINBIT_ERR_OUT_OF_MEMORY;
+    } catch (const std::exception& ex) {
+        return classify_exception(ex);
+    } catch (...) {
+        set_error("minbit_verify_file_ex: unknown internal exception");
+        return MINBIT_ERR_INTERNAL;
+    }
+}
+
+MINBIT_API minbit_status_t minbit_compress_stream_cb_ex(minbit_read_fn read_fn,
+                                                        void* read_ctx,
+                                                        minbit_write_fn write_fn,
+                                                        void* write_ctx,
+                                                        const minbit_compress_options_ex_t* opt,
+                                                        minbit_stats_t* out_stats) {
+    clear_error();
+    if (!read_fn || !write_fn) {
+        set_error("minbit_compress_stream_cb_ex: NULL callback");
+        return MINBIT_ERR_INVALID_ARG;
+    }
+    try {
+        minbit::CompressOptions copt;
+        std::shared_ptr<ProgressBridge> bridge;
+        if (!to_cpp_compress_opt_ex(opt, 0, copt, bridge)) {
+            return MINBIT_ERR_INVALID_ARG;
+        }
+        CallbackInBuf ibuf(read_fn, read_ctx);
+        std::istream is(&ibuf);
+        CallbackOutBuf obuf(write_fn, write_ctx);
+        std::ostream os(&obuf);
+
+        minbit::CompressStats st;
+        try {
+            minbit::MinBitCodec::compress_stream(is, os, copt, &st);
+        } catch (const std::exception& ex) {
+            if (ibuf.io_error() || obuf.io_error()) {
+                set_error("minbit_compress_stream_cb_ex: I/O callback failed");
+                return MINBIT_ERR_IO;
+            }
+            return classify_exception(ex);
+        }
+        if (ibuf.io_error() || obuf.io_error()) {
+            set_error("minbit_compress_stream_cb_ex: I/O callback failed");
+            return MINBIT_ERR_IO;
+        }
+        fill_c_stats(out_stats, st);
+        return MINBIT_OK;
+    } catch (const std::bad_alloc&) {
+        set_error("minbit_compress_stream_cb_ex: out of memory");
+        return MINBIT_ERR_OUT_OF_MEMORY;
+    } catch (const std::exception& ex) {
+        return classify_exception(ex);
+    } catch (...) {
+        set_error("minbit_compress_stream_cb_ex: unknown internal exception");
+        return MINBIT_ERR_INTERNAL;
+    }
+}
+
+MINBIT_API minbit_status_t minbit_decompress_stream_cb_ex(minbit_read_fn read_fn,
+                                                          void* read_ctx,
+                                                          minbit_write_fn write_fn,
+                                                          void* write_ctx,
+                                                          const minbit_decompress_options_ex_t* opt,
+                                                          minbit_stats_t* out_stats) {
+    clear_error();
+    if (!read_fn || !write_fn) {
+        set_error("minbit_decompress_stream_cb_ex: NULL callback");
+        return MINBIT_ERR_INVALID_ARG;
+    }
+    try {
+        minbit::DecompressOptions dopt;
+        std::shared_ptr<ProgressBridge> bridge;
+        if (!to_cpp_decompress_opt_ex(opt, dopt, bridge)) {
+            return MINBIT_ERR_INVALID_ARG;
+        }
+        CallbackInBuf ibuf(read_fn, read_ctx);
+        std::istream is(&ibuf);
+        CallbackOutBuf obuf(write_fn, write_ctx);
+        std::ostream os(&obuf);
+
+        minbit::DecompressStats st;
+        try {
+            minbit::MinBitCodec::decompress_stream(is, os, dopt, &st);
+        } catch (const std::exception& ex) {
+            if (ibuf.io_error() || obuf.io_error()) {
+                set_error("minbit_decompress_stream_cb_ex: I/O callback failed");
+                return MINBIT_ERR_IO;
+            }
+            return classify_exception(ex);
+        }
+        if (ibuf.io_error() || obuf.io_error()) {
+            set_error("minbit_decompress_stream_cb_ex: I/O callback failed");
+            return MINBIT_ERR_IO;
+        }
+        fill_c_stats(out_stats, st);
+        return MINBIT_OK;
+    } catch (const std::bad_alloc&) {
+        set_error("minbit_decompress_stream_cb_ex: out of memory");
+        return MINBIT_ERR_OUT_OF_MEMORY;
+    } catch (const std::exception& ex) {
+        return classify_exception(ex);
+    } catch (...) {
+        set_error("minbit_decompress_stream_cb_ex: unknown internal exception");
         return MINBIT_ERR_INTERNAL;
     }
 }

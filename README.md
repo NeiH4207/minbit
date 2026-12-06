@@ -38,8 +38,8 @@ Download CLI + `libminbit` + `include/minbit.h` directly from [GitHub Releases](
 - **100% Bit-Exact Cross-Platform Archives & Runtime SIMD Dispatch**: An archive compressed on **Windows (x86-64)**, **Linux (GCC/Clang x86-64/ARM64)**, or **macOS (Apple Silicon ARM64 NEON / Intel)** is guaranteed **bit-for-bit identical** and cross-decodable everywhere:
   - Unified SIMD [`LogisticMixer`](src/core/mixer.hpp) (`AVX2 _mm256_mulhrs_epi16` == `ARM64 NEON vqrdmulhq_s16` == `SSSE3 _mm_mulhrs_epi16` == scalar `(x * err2 + 16384) >> 15`), with **automatic x86-64 CPUID runtime dispatch** (`AVX2` → `SSSE3` → `SSE2`) in portable binaries and PyPI wheels.
   - Self-contained IEEE-754 deterministic `det_exp` / `det_log` / `det_round` in [`src/core/simd.hpp`](src/core/simd.hpp) (no OS `libm` ULP divergence).
-- **Streaming Chunked Format (`.mbit` v3), RAM Safety & Security Hardening** ([`src/codec/minbit_codec.hpp`](src/codec/minbit_codec.hpp)):
-  - Bounded-RAM pipelined multi-threaded compression & decompression for arbitrarily large files and Unix/Windows `stdin`/`stdout` pipes (`-` path), with **automatic 60% physical RAM thread capping on `-T0`**, explicit `--mem-mb <N>` memory budget, and live `stderr` progress/ETA on interactive terminals.
+- **Streaming Chunked Format (`.mbit` v3), Container-Aware RAM Safety & Security Hardening** ([`src/codec/minbit_codec.hpp`](src/codec/minbit_codec.hpp)):
+  - Bounded-RAM pipelined multi-threaded compression & decompression for arbitrarily large files and Unix/Windows `stdin`/`stdout` pipes (`-` path), with **Linux cgroup v2/v1 container RAM detection**, in-flight buffer memory accounting, automatic 60% RAM thread capping on `-T0`, explicit `--mem-mb <N>`, and live `stderr` progress/ETA on interactive terminals.
   - Header **CRC-16/CCITT**, per-block **IEEE CRC-32**, whole-stream **XXH64** + exact length/block-count footer, hard 64 MiB anti-OOM ceiling, and configurable `--max-out-mb` anti-zip-bomb guard.
   - Strict bijective per-block ARM64 (`BL`+`ADRP`) and x86 (`E8`/`E9`) BCJ filters ([`src/transforms/bcj_transform.hpp`](src/transforms/bcj_transform.hpp)) + automatic incompressible `RAW` fallback.
 - **Multi-Modal Adaptive Modeling**:
@@ -111,14 +111,18 @@ bash tests/test_cross_simd.sh   # Verify ARM64-NEON, x86-64 AVX2/SSSE3/SSE2, Sca
 ```
 
 ### C11 Library API (`include/minbit.h`)
-Link against `libminbit.a` or `libminbit.{dylib,so,dll}` (or CMake `minbit::minbit`):
+Link via CMake `find_package(minbit CONFIG REQUIRED)` (`minbit::minbit` / `minbit::shared` / `minbit::static`), `pkg-config --cflags --libs minbit`, or directly against `libminbit.a` / `libminbit.{dylib,so,dll}`:
+```cmake
+find_package(minbit 3.3 CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE minbit::minbit)
+```
 ```c
 #include "minbit.h"
 
 minbit_compress_options_t copt;
 minbit_compress_options_init(&copt);
-copt.level = 2;    /* 0 (fast-CM) .. 3 (max ratio) */
-copt.threads = 0;  /* auto CPU cores */
+copt.level = 2;    /* 0 (fast-CM) .. 4 (ultra 64 MiB) */
+copt.threads = 0;  /* auto RAM-safe CPU cores */
 
 uint8_t* comp = NULL; size_t comp_sz = 0;
 if (minbit_compress_alloc(src, src_sz, &comp, &comp_sz, &copt) == MINBIT_OK) {
@@ -131,7 +135,7 @@ if (minbit_compress_alloc(src, src_sz, &comp, &comp_sz, &copt) == MINBIT_OK) {
     minbit_free(comp);
 }
 ```
-Also provides caller-buffer (`minbit_compress_buffer` / `minbit_decompress_buffer`), streaming file (`minbit_compress_file` / `minbit_decompress_file` / `minbit_verify_file`), and custom I/O callback streaming (`minbit_compress_stream_cb` / `minbit_decompress_stream_cb`).
+Also provides caller-buffer (`minbit_compress_buffer` / `minbit_decompress_buffer`), streaming file (`minbit_compress_file` / `minbit_decompress_file` / `minbit_verify_file`), custom I/O callback streaming (`minbit_compress_stream_cb` / `minbit_decompress_stream_cb`), and ABI-versioned `*_ex` streaming APIs supporting explicit `max_memory_bytes` caps and thread-safe monotonic `minbit_progress_fn` callbacks.
 
 ### Python Package (`pip install minbit`)
 ```python
@@ -141,18 +145,23 @@ import minbit
 comp = minbit.compress(data, level=2, threads=0)
 raw  = minbit.decompress(comp, max_output_bytes=64 * 1024 * 1024)
 
-# Stdlib-style streaming open() (binary & UTF-8 text modes, bounded RAM)
+# Stdlib-style streaming open() (binary & UTF-8 text modes, bounded RAM, optional progress/RAM cap)
 with minbit.open("archive.txt.mbit", "wt", level=0, encoding="utf-8") as f:
     f.write("Hello MinBit streaming!\n")
 
 with minbit.open("archive.txt.mbit", "rt", encoding="utf-8") as f:
     print(f.read())
 
-# Direct C-level bounded-RAM file & integrity verification API
-stats = minbit.compress_file("scan.dcm", "scan.dcm.mbit", level=0, threads=0)
+# Direct C-level bounded-RAM file API with explicit RAM cap & progress callback
+stats = minbit.compress_file(
+    "scan.dcm", "scan.dcm.mbit",
+    level=0, threads=0, max_memory_bytes=2 * 1024**3,
+    on_progress=lambda done, total: print(f"{done}/{total} bytes", end="\r"),
+)
 minbit.verify_file("scan.dcm.mbit")
 minbit.decompress_file("scan.dcm.mbit", "scan_restored.dcm")
 ```
+The bundled `minbit` CLI installed by `pip install minbit` maintains **100% flag & default-output parity** with the native C++ CLI (`-T 1` default on `c`, `--mem-mb`, `--progress`/`--no-progress`, `bench --json`, and `-` pipes).
 
 ### CLI Examples
 ```bash

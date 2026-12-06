@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import io
+import json
 import os
 import subprocess
 import sys
@@ -64,11 +65,14 @@ class _FailingWriter:
 
 class TestMinBitPythonAPI(unittest.TestCase):
     def test_metadata(self) -> None:
-        self.assertEqual(minbit.version(), "3.2.0")
+        self.assertEqual(minbit.version(), "3.3.0")
         self.assertEqual(minbit.format_version(), 3)
         self.assertTrue(len(minbit.simd_backend()) > 0)
         self.assertTrue(os.path.isfile(minbit.library_path()))
         self.assertGreater(minbit.compress_bound(1024), 1024)
+        self.assertGreaterEqual(minbit.system_ram_bytes(), 64 * 1024 * 1024)
+        self.assertEqual(minbit.safe_threads(8, level=4, max_memory_bytes=1500 * 1024 * 1024), 1)
+        self.assertEqual(minbit.safe_threads(8, level=4, max_memory_bytes=2000 * 1024 * 1024), 2)
 
     def test_buffer_edge_cases_and_types(self) -> None:
         samples = [
@@ -319,12 +323,12 @@ class TestMinBitPythonAPI(unittest.TestCase):
             check=True,
             env=env,
         )
-        self.assertIn("3.2.0", ver.stdout)
+        self.assertIn("3.3.0", ver.stdout)
 
         # Full binary stdin -> stdout pipe round-trip using -0 shorthand flag
         raw = (b"Python CLI pipe streaming test payload 0123456789\n" * 2000)
         enc = subprocess.run(
-            [sys.executable, "-m", "minbit", "c", "-0", "-T2", "--block-kb", "32", "-", "-"],
+            [sys.executable, "-m", "minbit", "c", "-0", "-T2", "--block-kb", "32", "--mem-mb", "512", "-", "-"],
             input=raw,
             capture_output=True,
             check=True,
@@ -352,6 +356,90 @@ class TestMinBitPythonAPI(unittest.TestCase):
         )
         self.assertEqual(dec.stderr, b"")
         self.assertEqual(dec.stdout, raw)
+
+        # Strict CLI parity: default `minbit c src dst` (no flags) MUST match C++ CLI bit-for-bit,
+        # and `minbit bench --json` works cleanly!
+        with tempfile.TemporaryDirectory() as td:
+            p_in = Path(td) / "sample.txt"
+            p_py = Path(td) / "py_default.mbit"
+            p_cpp = Path(td) / "cpp_default.mbit"
+            p_in.write_bytes(raw[:40_000])
+
+            subprocess.run(
+                [sys.executable, "-m", "minbit", "c", "-q", str(p_in), str(p_py)],
+                check=True,
+                env=env,
+            )
+            if CLI_BIN.is_file():
+                subprocess.run(
+                    [str(CLI_BIN), "c", "-q", str(p_in), str(p_cpp)],
+                    check=True,
+                )
+                self.assertEqual(p_py.read_bytes(), p_cpp.read_bytes())
+
+            bench = subprocess.run(
+                [sys.executable, "-m", "minbit", "bench", "-0", "--json", str(p_in)],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+            )
+            j = json.loads(bench.stdout)
+            self.assertTrue(j["verified"])
+            self.assertEqual(j["orig_bytes"], 40_000)
+            self.assertLess(j["comp_bytes"], 40_000)
+
+    def test_v33_progress_callbacks_and_memory_caps(self) -> None:
+        raw = (b"MinBit v3.3.0 progress callback & RAM cap verification!\n" * 3500)
+        with tempfile.TemporaryDirectory() as td:
+            p_raw = Path(td) / "in.bin"
+            p_arc = Path(td) / "out.mbit"
+            p_dec = Path(td) / "dec.bin"
+            p_raw.write_bytes(raw)
+
+            enc_events: list[tuple[int, int]] = []
+            minbit.compress_file(
+                p_raw,
+                p_arc,
+                level=0,
+                threads=4,
+                block_size=32768,
+                max_memory_bytes=512 * 1024 * 1024,
+                on_progress=lambda done, tot: enc_events.append((done, tot)),
+            )
+            self.assertGreaterEqual(len(enc_events), 1)
+            self.assertEqual(enc_events[-1][0], len(raw))
+            self.assertEqual(enc_events[-1][1], len(raw))
+            for i in range(1, len(enc_events)):
+                self.assertGreaterEqual(enc_events[i][0], enc_events[i - 1][0])
+
+            dec_events: list[tuple[int, int]] = []
+            minbit.decompress_file(
+                p_arc,
+                p_dec,
+                threads=4,
+                max_memory_bytes=512 * 1024 * 1024,
+                on_progress=lambda done, tot: dec_events.append((done, tot)),
+            )
+            self.assertGreaterEqual(len(dec_events), 1)
+            self.assertEqual(dec_events[-1][0], len(raw))
+            self.assertEqual(p_dec.read_bytes(), raw)
+
+            # Progress callback works through minbit.open() too
+            open_events: list[int] = []
+            p_open = Path(td) / "open.mbit"
+            with minbit.open(
+                p_open,
+                "wb",
+                level=0,
+                threads=2,
+                block_size=32768,
+                max_memory_bytes=256 * 1024 * 1024,
+                on_progress=lambda d, _t: open_events.append(d),
+            ) as wf:
+                wf.write(raw)
+            self.assertGreaterEqual(len(open_events), 1)
+            self.assertEqual(open_events[-1], len(raw))
 
 
 if __name__ == "__main__":

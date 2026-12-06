@@ -17,7 +17,7 @@ import queue
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Optional, Union
+from typing import Any, BinaryIO, Callable, Optional, Union
 
 __all__ = [
     "__version__",
@@ -36,6 +36,8 @@ __all__ = [
     "format_version",
     "simd_backend",
     "library_path",
+    "system_ram_bytes",
+    "safe_threads",
     "compress_bound",
     "inspect_header",
     "compress",
@@ -48,7 +50,7 @@ __all__ = [
     "open",
 ]
 
-__version__ = "3.2.0"
+__version__ = "3.3.0"
 MINBIT_FORMAT_VERSION = 3
 MINBIT_MAX_LEVEL = 4
 MINBIT_MIN_BLOCK_SIZE = 32 * 1024
@@ -56,6 +58,7 @@ MINBIT_MAX_BLOCK_SIZE = 64 * 1024 * 1024
 
 BufferLike = Union[bytes, bytearray, memoryview]
 PathLike = Union[str, os.PathLike]
+ProgressCallback = Callable[[int, int], None]
 
 # C status codes (must match include/minbit.h)
 _MINBIT_OK = 0
@@ -179,6 +182,33 @@ class _CHeaderInfo(ctypes.Structure):
 
 _READ_CB = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
 _WRITE_CB = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+_PROGRESS_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64)
+
+
+class _CCompressOptionsEx(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("level", ctypes.c_int),
+        ("threads", ctypes.c_int),
+        ("block_size", ctypes.c_uint32),
+        ("auto_transform", ctypes.c_int),
+        ("allow_raw_fallback", ctypes.c_int),
+        ("max_memory_bytes", ctypes.c_uint64),
+        ("progress_fn", _PROGRESS_CB),
+        ("progress_ctx", ctypes.c_void_p),
+    ]
+
+
+class _CDecompressOptionsEx(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("threads", ctypes.c_int),
+        ("max_output_bytes", ctypes.c_uint64),
+        ("reject_trailing_bytes", ctypes.c_int),
+        ("max_memory_bytes", ctypes.c_uint64),
+        ("progress_fn", _PROGRESS_CB),
+        ("progress_ctx", ctypes.c_void_p),
+    ]
 
 
 def _candidate_lib_names() -> list[str]:
@@ -325,6 +355,55 @@ def _get_lib() -> ctypes.CDLL:
     ]
     lib.minbit_decompress_stream_cb.restype = ctypes.c_int
 
+    lib.minbit_system_ram_bytes.argtypes = []
+    lib.minbit_system_ram_bytes.restype = ctypes.c_uint64
+
+    lib.minbit_safe_threads.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_uint32]
+    lib.minbit_safe_threads.restype = ctypes.c_uint32
+
+    lib.minbit_compress_file_ex.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(_CCompressOptionsEx),
+        ctypes.POINTER(_CStats),
+    ]
+    lib.minbit_compress_file_ex.restype = ctypes.c_int
+
+    lib.minbit_decompress_file_ex.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(_CDecompressOptionsEx),
+        ctypes.POINTER(_CStats),
+    ]
+    lib.minbit_decompress_file_ex.restype = ctypes.c_int
+
+    lib.minbit_verify_file_ex.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(_CDecompressOptionsEx),
+        ctypes.POINTER(_CStats),
+    ]
+    lib.minbit_verify_file_ex.restype = ctypes.c_int
+
+    lib.minbit_compress_stream_cb_ex.argtypes = [
+        _READ_CB,
+        ctypes.c_void_p,
+        _WRITE_CB,
+        ctypes.c_void_p,
+        ctypes.POINTER(_CCompressOptionsEx),
+        ctypes.POINTER(_CStats),
+    ]
+    lib.minbit_compress_stream_cb_ex.restype = ctypes.c_int
+
+    lib.minbit_decompress_stream_cb_ex.argtypes = [
+        _READ_CB,
+        ctypes.c_void_p,
+        _WRITE_CB,
+        ctypes.c_void_p,
+        ctypes.POINTER(_CDecompressOptionsEx),
+        ctypes.POINTER(_CStats),
+    ]
+    lib.minbit_decompress_stream_cb_ex.restype = ctypes.c_int
+
     _LIB = lib
     _LIB_PATH = path
     return lib
@@ -412,6 +491,79 @@ def _make_decompress_opt(
     )
 
 
+def _make_progress_cb(
+    on_progress: Optional[ProgressCallback],
+) -> tuple[Any, list[Optional[BaseException]]]:
+    prog_exc: list[Optional[BaseException]] = [None]
+    if on_progress is None:
+        return _PROGRESS_CB(0), prog_exc
+
+    @_PROGRESS_CB
+    def _cb(_ctx: int, done_bytes: int, total_hint: int) -> None:
+        if prog_exc[0] is not None:
+            return
+        try:
+            on_progress(int(done_bytes), int(total_hint))
+        except BaseException as exc:  # noqa: BLE001
+            prog_exc[0] = exc
+
+    return _cb, prog_exc
+
+
+def _make_compress_opt_ex(
+    level: int,
+    threads: int,
+    block_size: int,
+    auto_transform: bool,
+    allow_raw_fallback: bool,
+    max_memory_bytes: int,
+    on_progress: Optional[ProgressCallback],
+) -> tuple[_CCompressOptionsEx, Any, list[Optional[BaseException]]]:
+    _make_compress_opt(level, threads, block_size, auto_transform, allow_raw_fallback)
+    if max_memory_bytes < 0:
+        raise MinBitInvalidArgError(
+            _MINBIT_ERR_INVALID_ARG, f"max_memory_bytes must be >= 0, got {max_memory_bytes}"
+        )
+    prog_cb, prog_exc = _make_progress_cb(on_progress)
+    opt = _CCompressOptionsEx(
+        struct_size=ctypes.sizeof(_CCompressOptionsEx),
+        level=level,
+        threads=threads,
+        block_size=block_size,
+        auto_transform=1 if auto_transform else 0,
+        allow_raw_fallback=1 if allow_raw_fallback else 0,
+        max_memory_bytes=max_memory_bytes,
+        progress_fn=prog_cb,
+        progress_ctx=None,
+    )
+    return opt, prog_cb, prog_exc
+
+
+def _make_decompress_opt_ex(
+    threads: int,
+    max_output_bytes: int,
+    reject_trailing_bytes: bool,
+    max_memory_bytes: int,
+    on_progress: Optional[ProgressCallback],
+) -> tuple[_CDecompressOptionsEx, Any, list[Optional[BaseException]]]:
+    _make_decompress_opt(threads, max_output_bytes, reject_trailing_bytes)
+    if max_memory_bytes < 0:
+        raise MinBitInvalidArgError(
+            _MINBIT_ERR_INVALID_ARG, f"max_memory_bytes must be >= 0, got {max_memory_bytes}"
+        )
+    prog_cb, prog_exc = _make_progress_cb(on_progress)
+    opt = _CDecompressOptionsEx(
+        struct_size=ctypes.sizeof(_CDecompressOptionsEx),
+        threads=threads,
+        max_output_bytes=max_output_bytes,
+        reject_trailing_bytes=1 if reject_trailing_bytes else 0,
+        max_memory_bytes=max_memory_bytes,
+        progress_fn=prog_cb,
+        progress_ctx=None,
+    )
+    return opt, prog_cb, prog_exc
+
+
 def _to_stats(st: _CStats) -> Stats:
     return Stats(
         original_size=int(st.original_size),
@@ -433,7 +585,7 @@ def _to_stats(st: _CStats) -> Stats:
 
 
 def version() -> str:
-    """Return the native libminbit version string (e.g. '3.2.0')."""
+    """Return the native libminbit version string (e.g. '3.3.0')."""
     return _get_lib().minbit_version_string().decode("ascii")
 
 
@@ -452,6 +604,27 @@ def library_path() -> str:
     _get_lib()
     assert _LIB_PATH is not None
     return _LIB_PATH
+
+
+def system_ram_bytes() -> int:
+    """Return effective system RAM in bytes (cgroup-aware inside Linux containers)."""
+    return int(_get_lib().minbit_system_ram_bytes())
+
+
+def safe_threads(
+    threads: int = 0,
+    *,
+    level: int = 2,
+    max_memory_bytes: int = 0,
+    block_size: int = 0,
+) -> int:
+    """Return RAM-safe worker thread count accounting for predictors + in-flight buffers."""
+    _make_compress_opt(level, threads, block_size, True, True)
+    if max_memory_bytes < 0:
+        raise MinBitInvalidArgError(
+            _MINBIT_ERR_INVALID_ARG, f"max_memory_bytes must be >= 0, got {max_memory_bytes}"
+        )
+    return int(_get_lib().minbit_safe_threads(threads, level, max_memory_bytes, block_size))
 
 
 def compress_bound(src_size: int, block_size: int = 0) -> int:
@@ -535,17 +708,23 @@ def compress_file(
     block_size: int = 0,
     auto_transform: bool = True,
     allow_raw_fallback: bool = True,
+    max_memory_bytes: int = 0,
+    on_progress: Optional[ProgressCallback] = None,
 ) -> Stats:
     """Stream-compress a file on disk using bounded RAM."""
     lib = _get_lib()
-    copt = _make_compress_opt(level, threads, block_size, auto_transform, allow_raw_fallback)
+    copt, _prog_keep, prog_exc = _make_compress_opt_ex(
+        level, threads, block_size, auto_transform, allow_raw_fallback, max_memory_bytes, on_progress
+    )
     st_out = _CStats()
-    rc = lib.minbit_compress_file(
+    rc = lib.minbit_compress_file_ex(
         os.fsencode(os.fspath(src_path)),
         os.fsencode(os.fspath(dst_path)),
         ctypes.byref(copt),
         ctypes.byref(st_out),
     )
+    if prog_exc[0] is not None:
+        raise prog_exc[0]
     _raise_for_status(lib, rc)
     return _to_stats(st_out)
 
@@ -557,17 +736,23 @@ def decompress_file(
     threads: int = 0,
     max_output_bytes: int = 0,
     reject_trailing_bytes: bool = True,
+    max_memory_bytes: int = 0,
+    on_progress: Optional[ProgressCallback] = None,
 ) -> Stats:
     """Stream-decompress a .mbit file on disk using bounded RAM."""
     lib = _get_lib()
-    dopt = _make_decompress_opt(threads, max_output_bytes, reject_trailing_bytes)
+    dopt, _prog_keep, prog_exc = _make_decompress_opt_ex(
+        threads, max_output_bytes, reject_trailing_bytes, max_memory_bytes, on_progress
+    )
     st_out = _CStats()
-    rc = lib.minbit_decompress_file(
+    rc = lib.minbit_decompress_file_ex(
         os.fsencode(os.fspath(src_path)),
         os.fsencode(os.fspath(dst_path)),
         ctypes.byref(dopt),
         ctypes.byref(st_out),
     )
+    if prog_exc[0] is not None:
+        raise prog_exc[0]
     _raise_for_status(lib, rc)
     return _to_stats(st_out)
 
@@ -578,16 +763,22 @@ def verify_file(
     threads: int = 0,
     max_output_bytes: int = 0,
     reject_trailing_bytes: bool = True,
+    max_memory_bytes: int = 0,
+    on_progress: Optional[ProgressCallback] = None,
 ) -> Stats:
     """Verify full integrity (CRC-16, per-block CRC-32, XXH64) of a .mbit archive."""
     lib = _get_lib()
-    dopt = _make_decompress_opt(threads, max_output_bytes, reject_trailing_bytes)
+    dopt, _prog_keep, prog_exc = _make_decompress_opt_ex(
+        threads, max_output_bytes, reject_trailing_bytes, max_memory_bytes, on_progress
+    )
     st_out = _CStats()
-    rc = lib.minbit_verify_file(
+    rc = lib.minbit_verify_file_ex(
         os.fsencode(os.fspath(src_path)),
         ctypes.byref(dopt),
         ctypes.byref(st_out),
     )
+    if prog_exc[0] is not None:
+        raise prog_exc[0]
     _raise_for_status(lib, rc)
     return _to_stats(st_out)
 
@@ -639,17 +830,23 @@ def compress_stream(
     block_size: int = 0,
     auto_transform: bool = True,
     allow_raw_fallback: bool = True,
+    max_memory_bytes: int = 0,
+    on_progress: Optional[ProgressCallback] = None,
 ) -> Stats:
     """Stream-compress from any readable binary file-like object to a writable one."""
     lib = _get_lib()
-    copt = _make_compress_opt(level, threads, block_size, auto_transform, allow_raw_fallback)
+    copt, _prog_keep, prog_exc = _make_compress_opt_ex(
+        level, threads, block_size, auto_transform, allow_raw_fallback, max_memory_bytes, on_progress
+    )
     read_cb, write_cb, cb_exc = _make_stream_callbacks(src, dst)
     st_out = _CStats()
-    rc = lib.minbit_compress_stream_cb(
+    rc = lib.minbit_compress_stream_cb_ex(
         read_cb, None, write_cb, None, ctypes.byref(copt), ctypes.byref(st_out)
     )
     if cb_exc[0] is not None:
         raise cb_exc[0]
+    if prog_exc[0] is not None:
+        raise prog_exc[0]
     _raise_for_status(lib, rc)
     return _to_stats(st_out)
 
@@ -661,17 +858,23 @@ def decompress_stream(
     threads: int = 0,
     max_output_bytes: int = 0,
     reject_trailing_bytes: bool = True,
+    max_memory_bytes: int = 0,
+    on_progress: Optional[ProgressCallback] = None,
 ) -> Stats:
     """Stream-decompress from any readable binary file-like object to a writable one."""
     lib = _get_lib()
-    dopt = _make_decompress_opt(threads, max_output_bytes, reject_trailing_bytes)
+    dopt, _prog_keep, prog_exc = _make_decompress_opt_ex(
+        threads, max_output_bytes, reject_trailing_bytes, max_memory_bytes, on_progress
+    )
     read_cb, write_cb, cb_exc = _make_stream_callbacks(src, dst)
     st_out = _CStats()
-    rc = lib.minbit_decompress_stream_cb(
+    rc = lib.minbit_decompress_stream_cb_ex(
         read_cb, None, write_cb, None, ctypes.byref(dopt), ctypes.byref(st_out)
     )
     if cb_exc[0] is not None:
         raise cb_exc[0]
+    if prog_exc[0] is not None:
+        raise prog_exc[0]
     _raise_for_status(lib, rc)
     return _to_stats(st_out)
 
@@ -701,6 +904,8 @@ class _MinBitWriteStream(io.RawIOBase):
         block_size: int,
         auto_transform: bool,
         allow_raw_fallback: bool,
+        max_memory_bytes: int = 0,
+        on_progress: Optional[ProgressCallback] = None,
     ) -> None:
         super().__init__()
         self._fileobj = fileobj
@@ -749,6 +954,8 @@ class _MinBitWriteStream(io.RawIOBase):
                     block_size=block_size,
                     auto_transform=auto_transform,
                     allow_raw_fallback=allow_raw_fallback,
+                    max_memory_bytes=max_memory_bytes,
+                    on_progress=on_progress,
                 )
             except BaseException as exc:  # noqa: BLE001
                 self._error = exc
@@ -837,6 +1044,8 @@ class _MinBitReadStream(io.RawIOBase):
         threads: int,
         max_output_bytes: int,
         reject_trailing_bytes: bool,
+        max_memory_bytes: int = 0,
+        on_progress: Optional[ProgressCallback] = None,
     ) -> None:
         super().__init__()
         self._fileobj = fileobj
@@ -875,6 +1084,8 @@ class _MinBitReadStream(io.RawIOBase):
                     threads=threads,
                     max_output_bytes=max_output_bytes,
                     reject_trailing_bytes=reject_trailing_bytes,
+                    max_memory_bytes=max_memory_bytes,
+                    on_progress=on_progress,
                 )
             except _StreamClosedEarly:
                 return
@@ -978,6 +1189,8 @@ def open(  # noqa: A001
     allow_raw_fallback: bool = True,
     max_output_bytes: int = 0,
     reject_trailing_bytes: bool = True,
+    max_memory_bytes: int = 0,
+    on_progress: Optional[ProgressCallback] = None,
     encoding: Optional[str] = None,
     errors: Optional[str] = None,
     newline: Optional[str] = None,
@@ -1005,15 +1218,19 @@ def open(  # noqa: A001
     if mode in ("r", "rb", "rt"):
         is_write = False
         disk_mode = "rb"
-        _make_decompress_opt(threads, max_output_bytes, reject_trailing_bytes)
+        _make_decompress_opt_ex(threads, max_output_bytes, reject_trailing_bytes, max_memory_bytes, on_progress)
     elif mode in ("w", "wb", "wt"):
         is_write = True
         disk_mode = "wb"
-        _make_compress_opt(level, threads, block_size, auto_transform, allow_raw_fallback)
+        _make_compress_opt_ex(
+            level, threads, block_size, auto_transform, allow_raw_fallback, max_memory_bytes, on_progress
+        )
     elif mode in ("x", "xb", "xt"):
         is_write = True
         disk_mode = "xb"
-        _make_compress_opt(level, threads, block_size, auto_transform, allow_raw_fallback)
+        _make_compress_opt_ex(
+            level, threads, block_size, auto_transform, allow_raw_fallback, max_memory_bytes, on_progress
+        )
     else:
         raise ValueError(f"Invalid mode: {mode!r} (expected r/rb/rt, w/wb/wt, or x/xb/xt)")
 
@@ -1036,6 +1253,8 @@ def open(  # noqa: A001
                 block_size=block_size,
                 auto_transform=auto_transform,
                 allow_raw_fallback=allow_raw_fallback,
+                max_memory_bytes=max_memory_bytes,
+                on_progress=on_progress,
             )
             buffered: Union[io.BufferedReader, io.BufferedWriter] = io.BufferedWriter(raw_stream)
         else:
@@ -1045,6 +1264,8 @@ def open(  # noqa: A001
                 threads=threads,
                 max_output_bytes=max_output_bytes,
                 reject_trailing_bytes=reject_trailing_bytes,
+                max_memory_bytes=max_memory_bytes,
+                on_progress=on_progress,
             )
             buffered = io.BufferedReader(raw_stream)
     except BaseException:

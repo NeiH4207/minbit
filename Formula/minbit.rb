@@ -48,5 +48,9 @@ class Minbit < Formula
     system ENV.cc, "-std=c11", testpath/"capi_test.c",
            "-I#{include}", "-L#{lib}", "-lminbit", "-o", testpath/"capi_test"
     system testpath/"capi_test"
+
+    assert_predicate lib/"pkgconfig/minbit.pc", :exist?
+    assert_match "-lminbit", (lib/"pkgconfig/minbit.pc").read
+    assert_predicate lib/"cmake/minbit/minbitConfig.cmake", :exist?
   end
 end

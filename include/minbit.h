@@ -24,7 +24,7 @@ extern "C" {
  */
 
 #define MINBIT_VERSION_MAJOR 3
-#define MINBIT_VERSION_MINOR 2
+#define MINBIT_VERSION_MINOR 3
 #define MINBIT_VERSION_PATCH 0
 
 #define MINBIT_FORMAT_VERSION 3u
@@ -104,6 +104,35 @@ typedef struct minbit_header_info {
 typedef int64_t (*minbit_read_fn)(void* user_ctx, void* buf, size_t max_bytes);
 typedef int64_t (*minbit_write_fn)(void* user_ctx, const void* buf, size_t num_bytes);
 
+/* Optional streaming progress callback (v3.3.0+):
+ * Invoked monotonically (serialized across worker threads) with cumulative
+ * processed bytes and optional total_hint (0 when unknown, e.g., pipes/decode).
+ */
+typedef void (*minbit_progress_fn)(void* user_ctx, uint64_t done_bytes, uint64_t total_hint);
+
+/* Extended streaming options (v3.3.0+, forward-compatible via struct_size). */
+typedef struct minbit_compress_options_ex {
+    size_t             struct_size;        /* MUST equal sizeof(minbit_compress_options_ex_t) */
+    int                level;              /* 0..4 */
+    int                threads;            /* 1 = single stream; 0 = auto RAM-safe cores; >1 = workers */
+    uint32_t           block_size;         /* 0 = auto; else clamped to [32 KiB .. 64 MiB] */
+    int                auto_transform;     /* non-zero = auto per-block BCJ ARM64/x86 filter */
+    int                allow_raw_fallback; /* non-zero = store incompressible blocks raw */
+    uint64_t           max_memory_bytes;   /* 0 = auto 60% RAM guard on threads==0; >0 = explicit cap */
+    minbit_progress_fn progress_fn;        /* optional progress callback (may be NULL) */
+    void*              progress_ctx;       /* user context forwarded to progress_fn */
+} minbit_compress_options_ex_t;
+
+typedef struct minbit_decompress_options_ex {
+    size_t             struct_size;           /* MUST equal sizeof(minbit_decompress_options_ex_t) */
+    int                threads;               /* 0 = auto RAM-safe cores; 1 = single thread; >1 = workers */
+    uint64_t           max_output_bytes;      /* 0 = unlimited; >0 = anti-zip-bomb strict output cap */
+    int                reject_trailing_bytes; /* non-zero = fail if trailing bytes follow footer */
+    uint64_t           max_memory_bytes;      /* 0 = auto 60% RAM guard on threads==0; >0 = explicit cap */
+    minbit_progress_fn progress_fn;           /* optional progress callback (may be NULL) */
+    void*              progress_ctx;          /* user context forwarded to progress_fn */
+} minbit_decompress_options_ex_t;
+
 /* ============================================================================
  * Version, Diagnostics & Option Initializers
  * ============================================================================
@@ -114,9 +143,16 @@ MINBIT_API uint32_t    minbit_format_version(void);
 MINBIT_API const char* minbit_simd_backend(void);
 MINBIT_API const char* minbit_status_string(minbit_status_t status);
 MINBIT_API const char* minbit_last_error(void);
+MINBIT_API uint64_t    minbit_system_ram_bytes(void);
+MINBIT_API uint32_t    minbit_safe_threads(int req_threads,
+                                           int level,
+                                           uint64_t max_memory_bytes,
+                                           uint32_t block_size_hint);
 
 MINBIT_API void minbit_compress_options_init(minbit_compress_options_t* opt);
 MINBIT_API void minbit_decompress_options_init(minbit_decompress_options_t* opt);
+MINBIT_API void minbit_compress_options_ex_init(minbit_compress_options_ex_t* opt);
+MINBIT_API void minbit_decompress_options_ex_init(minbit_decompress_options_ex_t* opt);
 
 /* ============================================================================
  * Header Inspection
@@ -217,6 +253,39 @@ MINBIT_API minbit_status_t minbit_decompress_stream_cb(minbit_read_fn read_fn,
                                                        void* write_ctx,
                                                        const minbit_decompress_options_t* opt,
                                                        minbit_stats_t* out_stats);
+
+/* ============================================================================
+ * Extended Streaming API (v3.3.0+: explicit RAM cap + progress callbacks)
+ * ============================================================================
+ */
+
+MINBIT_API minbit_status_t minbit_compress_file_ex(const char* src_path,
+                                                   const char* dst_path,
+                                                   const minbit_compress_options_ex_t* opt,
+                                                   minbit_stats_t* out_stats);
+
+MINBIT_API minbit_status_t minbit_decompress_file_ex(const char* src_path,
+                                                     const char* dst_path,
+                                                     const minbit_decompress_options_ex_t* opt,
+                                                     minbit_stats_t* out_stats);
+
+MINBIT_API minbit_status_t minbit_verify_file_ex(const char* src_path,
+                                                 const minbit_decompress_options_ex_t* opt,
+                                                 minbit_stats_t* out_stats);
+
+MINBIT_API minbit_status_t minbit_compress_stream_cb_ex(minbit_read_fn read_fn,
+                                                        void* read_ctx,
+                                                        minbit_write_fn write_fn,
+                                                        void* write_ctx,
+                                                        const minbit_compress_options_ex_t* opt,
+                                                        minbit_stats_t* out_stats);
+
+MINBIT_API minbit_status_t minbit_decompress_stream_cb_ex(minbit_read_fn read_fn,
+                                                          void* read_ctx,
+                                                          minbit_write_fn write_fn,
+                                                          void* write_ctx,
+                                                          const minbit_decompress_options_ex_t* opt,
+                                                          minbit_stats_t* out_stats);
 
 #ifdef __cplusplus
 }  /* extern "C" */

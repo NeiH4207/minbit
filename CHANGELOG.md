@@ -2,6 +2,24 @@
 
 All notable changes to MinBit are documented in this file.
 
+## [3.3.0] - 2026-12-06
+
+### Unified CLI Parity (`pip install minbit` == C++ CLI)
+- Brought the Python console script (`minbit` / `python -m minbit`) to **100% behavioral & flag parity** with the native C++ CLI:
+  - Unified default `c` thread count (`-T 1`) so `minbit c src dst` produces **bit-for-bit identical** archives whether installed via Homebrew or `pip`.
+  - Added `--mem-mb <N>`, `--progress` / `--no-progress` live TTY progress/ETA on `stderr`, `--no-transform`, `--no-raw`, and `minbit bench [--json]`.
+
+### Container-Aware RAM Guard & Fused 7-Bank Stage-1 SIMD
+- Added **Linux cgroup v2 (`memory.max`) & cgroup v1 (`memory.limit_in_bytes`)** memory limit detection in `src/core/stream_io.hpp` so `-T0` never triggers container OOM-kills inside Docker/Kubernetes pods.
+- Upgraded `MinBitCodec::resolve_safe_threads()` with `estimated_total_ram()` accounting for BOTH per-worker predictor RAM AND bounded-window `(threads + 2)` in-flight raw/payload block buffers.
+- Added fused 7-bank `LogisticMixer::predict_7()` / `update_7()` in `src/core/mixer.hpp` & `src/models/predictor.hpp`, loading Stage-1 input features `x` once across all 7 mixers and halving Stage-1 runtime-dispatch call overhead on portable x86-64 builds.
+
+### ABI-Safe C11 `_ex` API, Python Progress/RAM Caps & Downstream CMake/`pkg-config`
+- Added strictly additive, forward-compatible (`struct_size`-versioned) C11 APIs in `include/minbit.h` & `src/c_api.cpp`: `minbit_system_ram_bytes()`, `minbit_safe_threads()`, `minbit_compress_file_ex()`, `minbit_decompress_file_ex()`, `minbit_verify_file_ex()`, `minbit_compress_stream_cb_ex()`, and `minbit_decompress_stream_cb_ex()` with serialized, strictly monotonic `minbit_progress_fn` callbacks and explicit `max_memory_bytes` caps (100% ABI-compatible with `v3.0..v3.2`).
+- Exposed `minbit.system_ram_bytes()`, `minbit.safe_threads()`, and `max_memory_bytes` / `on_progress` keyword arguments across `compress_file`, `decompress_file`, `verify_file`, `compress_stream`, `decompress_stream`, and `minbit.open()`.
+- Exported `minbitConfig.cmake` / `minbitTargets.cmake` (`find_package(minbit CONFIG REQUIRED)`) and `minbit.pc` (`pkg-config --cflags --libs minbit`) in `CMakeLists.txt`, verified across macOS, Linux, and Windows CI + Homebrew `brew test`.
+- **100% Bitstream Compatible**: Levels `0..4` produce bit-for-bit identical `.mbit` v3 archives to `v3.0.0`/`v3.1.0`/`v3.2.0`.
+
 ## [3.2.0] - 2026-12-06
 
 ### x86-64 Runtime CPUID SIMD Dispatch

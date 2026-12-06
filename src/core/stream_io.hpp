@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <istream>
 #include <ostream>
 #include <stdexcept>
@@ -44,8 +46,47 @@ inline bool stderr_is_tty() noexcept {
 #endif
 }
 
-// Detect installed physical RAM in bytes (0 if unavailable). Used to cap auto-threads (-T0)
-// so high-memory archival presets (e.g., -4 @ ~740 MiB/thread) never OOM smaller machines.
+// Parse a Linux cgroup v2 (`memory.max`) or cgroup v1 (`memory.limit_in_bytes`) limit string.
+// Returns a valid byte limit < host_ram (or 0 if "max", unlimited sentinel, invalid, or >= host_ram).
+inline uint64_t parse_cgroup_memory_limit(const std::string& raw, uint64_t host_ram) noexcept {
+    size_t start = 0;
+    while (start < raw.size() &&
+           (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')) {
+        ++start;
+    }
+    if (start >= raw.size() || raw[start] < '0' || raw[start] > '9') {
+        return 0;  // "max" or non-numeric
+    }
+    uint64_t val = 0;
+    size_t pos = start;
+    while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9') {
+        const uint64_t digit = static_cast<uint64_t>(raw[pos] - '0');
+        if (val > (UINT64_MAX - digit) / 10ULL) {
+            return 0;  // overflow -> treat as unlimited
+        }
+        val = val * 10ULL + digit;
+        ++pos;
+    }
+    // Reject trailing non-whitespace garbage, zero, or cgroup v1 ~2^63 unlimited sentinels
+    while (pos < raw.size()) {
+        if (raw[pos] != ' ' && raw[pos] != '\t' && raw[pos] != '\r' && raw[pos] != '\n') {
+            return 0;
+        }
+        ++pos;
+    }
+    static constexpr uint64_t UNLIMITED_SENTINEL = 1ULL << 60;
+    if (val == 0u || val >= UNLIMITED_SENTINEL) {
+        return 0;
+    }
+    if (host_ram > 0u && val >= host_ram) {
+        return 0;
+    }
+    return val;
+}
+
+// Detect effective available RAM in bytes (0 if unavailable).
+// On Linux containers (Docker/Kubernetes), honors cgroup v2 (`memory.max`) and cgroup v1
+// (`memory.limit_in_bytes`) so auto-threading (-T0) never triggers container OOM-kill.
 inline uint64_t detect_system_ram_bytes() noexcept {
 #if defined(_WIN32)
     MEMORYSTATUSEX ms{};
@@ -62,12 +103,34 @@ inline uint64_t detect_system_ram_bytes() noexcept {
     }
     return 0;
 #elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
+    uint64_t phys = 0;
     const long pages = sysconf(_SC_PHYS_PAGES);
     const long page_sz = sysconf(_SC_PAGE_SIZE);
     if (pages > 0 && page_sz > 0) {
-        return static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_sz);
+        phys = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_sz);
     }
-    return 0;
+#if defined(__linux__)
+    static constexpr const char* kCgroupPaths[2] = {
+        "/sys/fs/cgroup/memory.max",                  // cgroup v2
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes" // cgroup v1
+    };
+    uint64_t eff = phys;
+    for (const char* path : kCgroupPaths) {
+        std::ifstream f(path);
+        if (!f) continue;
+        std::string line;
+        if (std::getline(f, line)) {
+            const uint64_t lim = parse_cgroup_memory_limit(line, phys);
+            if (lim > 0u) {
+                eff = (eff == 0u) ? lim : std::min(eff, lim);
+                break;
+            }
+        }
+    }
+    return eff;
+#else
+    return phys;
+#endif
 #else
     return 0;
 #endif

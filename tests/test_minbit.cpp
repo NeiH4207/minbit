@@ -233,8 +233,39 @@ void test_mixer_simd_equivalence() {
             c_b1.update(x, y);
             c_b2.update(x, y);
         }
+
+        // Verify 7-bank fused Stage-1 predict_7/update_7 matches 7 independent mixers bit-for-bit
+        LogisticMixer s_a[7] = {
+            LogisticMixer(69, 4, 700, 4800, 100), LogisticMixer(69, 4, 650, 4400, -50),
+            LogisticMixer(69, 4, 600, 4000, 200), LogisticMixer(69, 4, 550, 3600, 0),
+            LogisticMixer(69, 4, 500, 3200, 64),  LogisticMixer(69, 4, 480, 3000, -32),
+            LogisticMixer(69, 4, 450, 2800, 128)
+        };
+        LogisticMixer s_b[7] = {
+            LogisticMixer(69, 4, 700, 4800, 100), LogisticMixer(69, 4, 650, 4400, -50),
+            LogisticMixer(69, 4, 600, 4000, 200), LogisticMixer(69, 4, 550, 3600, 0),
+            LogisticMixer(69, 4, 500, 3200, 64),  LogisticMixer(69, 4, 480, 3000, -32),
+            LogisticMixer(69, 4, 450, 2800, 128)
+        };
+        for (int iter = 0; iter < 500; ++iter) {
+            for (size_t i = 0; i < 80; ++i) {
+                x[i] = (i < 69) ? static_cast<int16_t>((int(rng() % 6144)) - 3072) : 0;
+            }
+            size_t cs[7];
+            for (int k = 0; k < 7; ++k) cs[k] = rng() & 3u;
+            LogisticMixer::predict_7(s_a[0], cs[0], s_a[1], cs[1], s_a[2], cs[2], s_a[3], cs[3],
+                                     s_a[4], cs[4], s_a[5], cs[5], s_a[6], cs[6], x);
+            for (int k = 0; k < 7; ++k) {
+                s_b[k].predict(x, cs[k]);
+                assert(s_a[k].last_prob() == s_b[k].last_prob());
+                assert(s_a[k].last_stretched() == s_b[k].last_stretched());
+            }
+            const int y = static_cast<int>(rng() & 1u);
+            LogisticMixer::update_7(s_a[0], s_a[1], s_a[2], s_a[3], s_a[4], s_a[5], s_a[6], x, y);
+            for (int k = 0; k < 7; ++k) s_b[k].update(x, y);
+        }
     }
-    std::cout << "[PASS] LogisticMixer " << active_simd_name() << " == Scalar bit-exact (dot1/3/4 + upd1/3/4)\n";
+    std::cout << "[PASS] LogisticMixer " << active_simd_name() << " == Scalar bit-exact (dot1/3/4/7 + upd1/3/4/7)\n";
 }
 
 void test_bcj_bijectivity() {
@@ -456,18 +487,31 @@ void test_ram_guard_and_progress() {
     const uint64_t ram = detect_system_ram_bytes();
     assert(ram >= 64ULL * 1024ULL * 1024ULL);  // Any modern CI/dev host has >= 64 MiB RAM
 
-    // Explicit RAM cap scales thread count deterministically (L4 ~740 MiB/thread)
+    // Linux cgroup v2 & v1 memory limit parser tests (platform-independent)
+    const uint64_t host16g = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    assert(parse_cgroup_memory_limit("2147483648\n", host16g) == 2147483648ULL);
+    assert(parse_cgroup_memory_limit("max\n", host16g) == 0ULL);
+    assert(parse_cgroup_memory_limit("9223372036854771712\n", host16g) == 0ULL);  // cgroup v1 unlimited
+    assert(parse_cgroup_memory_limit("34359738368\n", host16g) == 0ULL);          // > host RAM
+    assert(parse_cgroup_memory_limit("notanumber\n", host16g) == 0ULL);
+    assert(parse_cgroup_memory_limit("0\n", host16g) == 0ULL);
+
+    // Explicit RAM cap accounts for BOTH predictor state AND (T+2) in-flight block buffers!
+    // At L4 (740 MiB/thread + 64 MiB blocks -> 1.5x = 96 MiB/slot):
+    //   T=2 needs 2*740 + 4*96 = 1864 MiB -> 1500 MiB cap MUST clamp to T=1, 2000 MiB allows T=2!
     assert(MinBitCodec::resolve_safe_threads(8, 4, 800ULL * 1024ULL * 1024ULL) == 1u);
-    assert(MinBitCodec::resolve_safe_threads(8, 4, 1600ULL * 1024ULL * 1024ULL) == 2u);
+    assert(MinBitCodec::resolve_safe_threads(8, 4, 1500ULL * 1024ULL * 1024ULL) == 1u);
+    assert(MinBitCodec::resolve_safe_threads(8, 4, 2000ULL * 1024ULL * 1024ULL) == 2u);
     assert(MinBitCodec::resolve_safe_threads(8, 4, 300ULL * 1024ULL * 1024ULL) == 1u);  // floor = 1
     assert(MinBitCodec::resolve_safe_threads(1, 4, 100ULL * 1024ULL * 1024ULL) == 1u);
 
-    // Auto -T0 RAM guard respects 60% of physical RAM
+    // Auto -T0 RAM guard respects 60% of effective RAM (including in-flight buffers)
     const uint32_t auto_l4 = MinBitCodec::resolve_safe_threads(0, 4, 0);
     const uint64_t budget60 = (ram / 100u) * 60u;
-    const uint32_t max_safe_l4 = static_cast<uint32_t>(
-        std::max<uint64_t>(1u, budget60 / MinBitCodec::estimated_ram_per_thread(4)));
-    assert(auto_l4 >= 1u && auto_l4 <= max_safe_l4);
+    assert(auto_l4 >= 1u);
+    if (auto_l4 > 1u) {
+        assert(MinBitCodec::estimated_total_ram(auto_l4, 4, 0) <= budget60);
+    }
 
     // Progress callback fires and reaches exact input/output byte counts in both ST and MT
     std::vector<uint8_t> payload(400000);

@@ -78,6 +78,51 @@ jobs:
         run: |
           ctest --test-dir build --output-on-failure -C Release
 
+      - name: Verify CMake Install, find_package(minbit), and pkg-config Metadata
+        shell: bash
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          PREFIX_DIR="$(pwd -W 2>/dev/null || pwd)/install_stage"
+          cmake --install build --config Release --prefix "$PREFIX_DIR"
+          test -f "$PWD/install_stage/lib/pkgconfig/minbit.pc" || test -f "$PWD/install_stage/lib64/pkgconfig/minbit.pc"
+          mkdir -p consumer_test
+          cat > consumer_test/CMakeLists.txt << 'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(minbit_consumer LANGUAGES C)
+          find_package(minbit 3.3 CONFIG REQUIRED)
+          add_executable(consumer main.c)
+          target_link_libraries(consumer PRIVATE minbit::minbit)
+          EOF
+          cat > consumer_test/main.c << 'EOF'
+          #undef NDEBUG
+          #include <assert.h>
+          #include <string.h>
+          #include "minbit.h"
+          int main(void) {
+              assert(strcmp(minbit_version_string(), "3.3.0") == 0);
+              assert(minbit_system_ram_bytes() > 0);
+              const char *msg = "find_package(minbit) consumer OK!";
+              uint8_t *c = NULL, *d = NULL;
+              size_t cs = 0, ds = 0;
+              assert(minbit_compress_alloc(msg, strlen(msg), &c, &cs, NULL) == MINBIT_OK);
+              assert(minbit_decompress_alloc(c, cs, &d, &ds, NULL) == MINBIT_OK);
+              assert(ds == strlen(msg) && memcmp(d, msg, ds) == 0);
+              minbit_free(c);
+              minbit_free(d);
+              return 0;
+          }
+          EOF
+          cmake -S consumer_test -B consumer_build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PREFIX_DIR"
+          cmake --build consumer_build --config Release
+          if [ -f consumer_build/Release/consumer.exe ]; then
+            PATH="$PWD/install_stage/bin:$PATH" ./consumer_build/Release/consumer.exe
+          else
+            ./consumer_build/consumer
+          fi
+          rm -rf install_stage consumer_test consumer_build
+
       - name: Run CLI Pipe Streaming & Security Fuzz Suite
         shell: bash
         env:

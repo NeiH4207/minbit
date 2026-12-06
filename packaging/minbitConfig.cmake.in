@@ -1,0 +1,14 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+include("${CMAKE_CURRENT_LIST_DIR}/minbitTargets.cmake")
+
+if(TARGET minbit::shared AND NOT TARGET minbit::minbit)
+    add_library(minbit::minbit ALIAS minbit::shared)
+elseif(TARGET minbit::static AND NOT TARGET minbit::minbit)
+    add_library(minbit::minbit ALIAS minbit::static)
+endif()
+
+check_required_components(minbit)
