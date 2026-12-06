@@ -65,7 +65,7 @@ class _FailingWriter:
 
 class TestMinBitPythonAPI(unittest.TestCase):
     def test_metadata(self) -> None:
-        self.assertEqual(minbit.version(), "3.3.0")
+        self.assertEqual(minbit.version(), "3.4.0")
         self.assertEqual(minbit.format_version(), 3)
         self.assertTrue(len(minbit.simd_backend()) > 0)
         self.assertTrue(os.path.isfile(minbit.library_path()))
@@ -323,7 +323,7 @@ class TestMinBitPythonAPI(unittest.TestCase):
             check=True,
             env=env,
         )
-        self.assertIn("3.3.0", ver.stdout)
+        self.assertIn("3.4.0", ver.stdout)
 
         # Full binary stdin -> stdout pipe round-trip using -0 shorthand flag
         raw = (b"Python CLI pipe streaming test payload 0123456789\n" * 2000)
@@ -440,6 +440,109 @@ class TestMinBitPythonAPI(unittest.TestCase):
                 wf.write(raw)
             self.assertGreaterEqual(len(open_events), 1)
             self.assertEqual(open_events[-1], len(raw))
+
+    def test_v34_shorthand_and_tar_dir_archives(self) -> None:
+        env = os.environ.copy()
+        py_src = str(ROOT / "python")
+        env["PYTHONPATH"] = py_src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["MINBIT_LIB_PATH"] = minbit.library_path()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Single-file shorthand + overwrite guard
+            note = root / "report.txt"
+            note_body = b"MinBit v3.4.0 single-file shorthand payload!\n" * 200
+            note.write_bytes(note_body)
+
+            subprocess.run([sys.executable, "-m", "minbit", "-0", "-q", str(note)], check=True, env=env)
+            note_arc = root / "report.txt.mbit"
+            self.assertTrue(note_arc.is_file())
+            self.assertTrue(note.is_file())  # original kept!
+
+            # Second run without -f MUST refuse overwrite
+            r_dup = subprocess.run([sys.executable, "-m", "minbit", "-0", str(note)], capture_output=True, env=env)
+            self.assertNotEqual(r_dup.returncode, 0)
+            subprocess.run([sys.executable, "-m", "minbit", "-0", "-f", "-q", str(note)], check=True, env=env)
+
+            # Decompress shorthand strips .mbit back to report.txt
+            note.unlink()
+            subprocess.run([sys.executable, "-m", "minbit", "-q", str(note_arc)], check=True, env=env)
+            self.assertEqual(note.read_bytes(), note_body)
+
+            # 2. Directory -> .tar.mbit streaming API & CLI (incl. PAX long >100B & UTF-8 names)
+            ds = root / "my_dataset"
+            (ds / "empty_dir").mkdir(parents=True)
+            (ds / "sub").mkdir(parents=True)
+            long_name = "long_" + ("x" * 105) + ".txt"
+            utf8_name = "tài_liệu_tiếng_việt.txt"
+            (ds / "a.txt").write_bytes(b"Alpha text " * 400)
+            (ds / "empty.bin").write_bytes(b"")
+            (ds / "sub" / long_name).write_bytes(b"PAX long path data!\n" * 200)
+            (ds / "sub" / utf8_name).write_text("Xin chào MinBit v3.4.0!\n", encoding="utf-8")
+
+            py_tar_arc = root / "py_ds.tar.mbit"
+            cst = minbit.compress_dir(ds, py_tar_arc, level=0, threads=1)
+            self.assertGreater(cst.original_size, 4096)
+
+            out_py = root / "out_py"
+            est = minbit.extract_dir(py_tar_arc, out_py)
+            self.assertEqual(est.files, 4)
+            self.assertTrue((out_py / "my_dataset" / "empty_dir").is_dir())
+            self.assertEqual((out_py / "my_dataset" / "sub" / long_name).read_bytes(), b"PAX long path data!\n" * 200)
+            self.assertEqual(
+                (out_py / "my_dataset" / "sub" / utf8_name).read_text(encoding="utf-8"),
+                "Xin chào MinBit v3.4.0!\n",
+            )
+
+            # Overwrite guard without force=True
+            with self.assertRaises(FileExistsError):
+                minbit.extract_dir(py_tar_arc, out_py, force=False)
+            minbit.extract_dir(py_tar_arc, out_py, force=True)
+
+            # 3. CLI shorthand directory round-trip + C++ <-> Python cross-compatibility!
+            subprocess.run([sys.executable, "-m", "minbit", "-0", "-q", str(ds)], check=True, env=env)
+            auto_tar = root / "my_dataset.tar.mbit"
+            self.assertTrue(auto_tar.is_file())
+            self.assertEqual(auto_tar.read_bytes(), py_tar_arc.read_bytes())
+
+            out_cli = root / "out_cli"
+            subprocess.run(
+                [sys.executable, "-m", "minbit", "-q", str(auto_tar), "-C", str(out_cli)],
+                check=True,
+                env=env,
+            )
+            self.assertEqual((out_cli / "my_dataset" / "a.txt").read_bytes(), b"Alpha text " * 400)
+
+            if CLI_BIN.is_file():
+                cpp_tar = root / "cpp_ds.tar.mbit"
+                subprocess.run([str(CLI_BIN), "c", "-0", "-q", str(ds), str(cpp_tar)], check=True)
+                # Python extracts C++-created .tar.mbit AND C++ extracts Python-created .tar.mbit!
+                out_from_cpp = root / "out_from_cpp"
+                minbit.extract_dir(cpp_tar, out_from_cpp)
+                self.assertEqual((out_from_cpp / "my_dataset" / "a.txt").read_bytes(), b"Alpha text " * 400)
+                self.assertEqual(
+                    (out_from_cpp / "my_dataset" / "sub" / long_name).read_bytes(),
+                    b"PAX long path data!\n" * 200,
+                )
+
+                out_from_py = root / "out_from_py"
+                subprocess.run([str(CLI_BIN), "-q", str(py_tar_arc), "-C", str(out_from_py)], check=True)
+                self.assertEqual((out_from_py / "my_dataset" / "a.txt").read_bytes(), b"Alpha text " * 400)
+                self.assertEqual(
+                    (out_from_py / "my_dataset" / "sub" / utf8_name).read_text(encoding="utf-8"),
+                    "Xin chào MinBit v3.4.0!\n",
+                )
+
+            # 4. Adversarial Zip-Slip TAR inside .tar.mbit MUST be rejected!
+            from minbit._tar import _make_ustar_header
+
+            evil_hdr = _make_ustar_header("../escaped.txt", 0o644, 4, 0, b"0")
+            evil_tar = evil_hdr + b"evil" + (b"\x00" * (508 + 1024))
+            evil_arc = root / "evil.tar.mbit"
+            evil_arc.write_bytes(minbit.compress(evil_tar, level=0))
+            with self.assertRaises(ValueError):
+                minbit.extract_dir(evil_arc, root / "jail", force=True)
+            self.assertFalse((root / "escaped.txt").exists())
 
 
 if __name__ == "__main__":

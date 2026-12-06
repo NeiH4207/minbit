@@ -91,7 +91,7 @@ jobs:
           cat > consumer_test/CMakeLists.txt << 'EOF'
           cmake_minimum_required(VERSION 3.16)
           project(minbit_consumer LANGUAGES C)
-          find_package(minbit 3.3 CONFIG REQUIRED)
+          find_package(minbit 3.4 CONFIG REQUIRED)
           add_executable(consumer main.c)
           target_link_libraries(consumer PRIVATE minbit::minbit)
           EOF
@@ -101,7 +101,7 @@ jobs:
           #include <string.h>
           #include "minbit.h"
           int main(void) {
-              assert(strcmp(minbit_version_string(), "3.3.0") == 0);
+              assert(strcmp(minbit_version_string(), "3.4.0") == 0);
               assert(minbit_system_ram_bytes() > 0);
               const char *msg = "find_package(minbit) consumer OK!";
               uint8_t *c = NULL, *d = NULL;

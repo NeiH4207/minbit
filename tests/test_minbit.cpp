@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../src/codec/minbit_codec.hpp"
+#include "../src/core/tar_stream.hpp"
 
 using namespace minbit;
 
@@ -562,6 +563,164 @@ void test_ram_guard_and_progress() {
               << " MiB RAM, auto L4 T=" << auto_l4 << ") & ST/MT progress callbacks\n";
 }
 
+void test_tar_streaming_and_security() {
+    namespace fs = std::filesystem;
+
+    // 1. Strict Zip-Slip & symlink escape validators
+    assert(validate_tar_relpath("dir/sub/file.txt") == "dir/sub/file.txt");
+    assert(validate_tar_relpath("./dir/./file.txt") == "dir/file.txt");
+    auto expect_bad_path = [](const std::string& p) {
+        bool threw = false;
+        try {
+            (void)validate_tar_relpath(p);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        assert(threw);
+    };
+    expect_bad_path("");
+    expect_bad_path("/etc/passwd");
+    expect_bad_path("\\Windows\\System32\\cmd.exe");
+    expect_bad_path("C:\\evil.txt");
+    expect_bad_path("C:evil.txt");
+    expect_bad_path("../escape.txt");
+    expect_bad_path("dir/../../escape.txt");
+    expect_bad_path("dir\\..\\..\\escape.txt");
+    expect_bad_path(std::string("a\0b", 3));
+
+    validate_tar_symlink_target("proj/sub/link", "../file.txt");
+    validate_tar_symlink_target("proj/sub/link", "sibling.txt");
+    auto expect_bad_link = [](const std::string& entry, const std::string& target) {
+        bool threw = false;
+        try {
+            validate_tar_symlink_target(entry, target);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        assert(threw);
+    };
+    expect_bad_link("proj/link", "/etc/passwd");
+    expect_bad_link("proj/link", "C:\\Windows\\win.ini");
+    expect_bad_link("proj/link", "../../escape.txt");
+    expect_bad_link("link", "../escape.txt");
+
+    // 2. End-to-end streaming directory -> .tar.mbit -> safe extract round-trip
+    //    Includes nested dirs, empty dir, >100-char PAX filename, UTF-8 filename, and 0-byte file!
+    const fs::path base = fs::temp_directory_path() / "minbit_v34_tar_unit_test";
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    const fs::path src_dir = base / "my_dataset";
+    const fs::path out_dir = base / "restored";
+    fs::create_directories(src_dir / "empty_sub");
+    fs::create_directories(src_dir / "nested" / "deep");
+
+    const std::string long_name =
+        "very_long_filename_exceeding_100_bytes_to_force_posix_pax_extended_header_verification_0123456789_abcdef.txt";
+    const std::string utf8_name = "ti\xE1\xBA\xBFng_vi\xE1\xBB\x87t_\xF0\x9F\x9A\x80.txt";
+
+    auto write_text = [](const fs::path& p, const std::string& s) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        assert(f.good());
+        f.write(s.data(), static_cast<std::streamsize>(s.size()));
+    };
+    auto read_text = [](const fs::path& p) -> std::string {
+        std::ifstream f(p, std::ios::binary);
+        assert(f.good());
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+
+    const std::string f1_body = "File one content!\n" + std::string(5000, 'A');
+    const std::string f2_body = "Long PAX path payload!\n" + std::string(4099, 'B');
+    const std::string f3_body = "Xin chao UTF-8 PAX payload!\n";
+    write_text(src_dir / "a.txt", f1_body);
+    write_text(src_dir / "empty.bin", "");
+    write_text(src_dir / "nested" / "deep" / long_name, f2_body);
+    write_text(src_dir / "nested" / tar_detail::utf8_to_path(utf8_name), f3_body);
+
+    // Compress streaming TAR directly into .tar.mbit in memory (zero temp .tar!)
+    std::ostringstream arc_oss(std::ios::binary);
+    {
+        TarInputStreamBuf tar_in_buf(src_dir);
+        std::istream tar_in(&tar_in_buf);
+        CompressOptions opt;
+        opt.level = 0;
+        opt.threads = 2;
+        opt.block_size = 32768;
+        opt.known_input_size = tar_in_buf.total_bytes();
+        CompressStats cst;
+        MinBitCodec::compress_stream(tar_in, arc_oss, opt, &cst);
+        assert(cst.original_size == tar_in_buf.total_bytes());
+    }
+    const std::string arc_bytes = arc_oss.str();
+
+    // Extract safely into out_dir
+    {
+        std::istringstream arc_iss(arc_bytes, std::ios::binary);
+        TarExtractStreamBuf tar_out_buf(out_dir, false);
+        std::ostream tar_out(&tar_out_buf);
+        tar_out.exceptions(std::ios::badbit);
+        MinBitCodec::decompress_stream(arc_iss, tar_out);
+        tar_out_buf.finish();
+        assert(tar_out_buf.files_extracted() == 4u);
+    }
+
+    assert(fs::is_directory(out_dir / "my_dataset" / "empty_sub"));
+    assert(read_text(out_dir / "my_dataset" / "a.txt") == f1_body);
+    assert(read_text(out_dir / "my_dataset" / "empty.bin").empty());
+    assert(read_text(out_dir / "my_dataset" / "nested" / "deep" / long_name) == f2_body);
+    assert(read_text(out_dir / "my_dataset" / "nested" / tar_detail::utf8_to_path(utf8_name)) == f3_body);
+
+    // Re-extract without force MUST fail (overwrite guard); with force=true MUST succeed!
+    {
+        bool refused = false;
+        try {
+            std::istringstream arc_iss(arc_bytes, std::ios::binary);
+            TarExtractStreamBuf tar_out_buf(out_dir, false);
+            std::ostream tar_out(&tar_out_buf);
+            tar_out.exceptions(std::ios::badbit);
+            MinBitCodec::decompress_stream(arc_iss, tar_out);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        assert(refused);
+    }
+    {
+        std::istringstream arc_iss(arc_bytes, std::ios::binary);
+        TarExtractStreamBuf tar_out_buf(out_dir, true);
+        std::ostream tar_out(&tar_out_buf);
+        tar_out.exceptions(std::ios::badbit);
+        MinBitCodec::decompress_stream(arc_iss, tar_out);
+        tar_out_buf.finish();
+    }
+
+    // 3. Adversarial crafted Zip-Slip .tar.mbit archive MUST be rejected on extract!
+    {
+        auto evil_hdr = tar_detail::make_ustar_header("../pwned.txt", 0644u, 4u, 0u, '0');
+        std::vector<uint8_t> evil_tar(evil_hdr.begin(), evil_hdr.end());
+        evil_tar.insert(evil_tar.end(), {'e', 'v', 'i', 'l'});
+        evil_tar.insert(evil_tar.end(), 508u + 1024u, 0u);
+        CompressOptions opt;
+        opt.level = 0;
+        auto evil_arc = MinBitCodec::compress(evil_tar.data(), evil_tar.size(), opt);
+        std::string evil_s(reinterpret_cast<const char*>(evil_arc.data()), evil_arc.size());
+        bool blocked = false;
+        try {
+            std::istringstream iss(evil_s, std::ios::binary);
+            TarExtractStreamBuf tar_out_buf(base / "jail", true);
+            std::ostream tar_out(&tar_out_buf);
+            tar_out.exceptions(std::ios::badbit);
+            MinBitCodec::decompress_stream(iss, tar_out);
+        } catch (const std::runtime_error&) {
+            blocked = true;
+        }
+        assert(blocked);
+        assert(!fs::exists(base / "pwned.txt"));
+    }
+
+    fs::remove_all(base, ec);
+    std::cout << "[PASS] Streaming POSIX USTAR/PAX TAR round-trip, overwrite guard & Zip-Slip security\n";
+}
+
 }  // namespace
 
 int main() {
@@ -574,6 +733,7 @@ int main() {
     test_streaming_and_determinism();
     test_security_hardening();
     test_ram_guard_and_progress();
+    test_tar_streaming_and_security();
     std::cout << "ALL MINBIT UNIT & SECURITY TESTS PASSED!\n";
     return 0;
 }

@@ -37,6 +37,15 @@ inline void setup_binary_stdio() noexcept {
 #endif
 }
 
+// Return true if stdout is connected to an interactive terminal.
+inline bool stdout_is_tty() noexcept {
+#if defined(_WIN32)
+    return _isatty(_fileno(stdout)) != 0;
+#else
+    return isatty(fileno(stdout)) != 0;
+#endif
+}
+
 // Return true if stderr is connected to an interactive terminal (for live progress bars).
 inline bool stderr_is_tty() noexcept {
 #if defined(_WIN32)

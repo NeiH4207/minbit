@@ -2,6 +2,23 @@
 
 All notable changes to MinBit are documented in this file.
 
+## [3.4.0] - 2026-12-06
+
+### Shorthand `.mbit` UX & Zero-Dependency Streaming `.tar.mbit` Directory Archiving
+- **Everyday `zstd`-Style Shorthand** (identical across C++ CLI and Python `pip` CLI):
+  - `minbit report.pdf` → auto-creates `report.pdf.mbit` (keeps original file; refuses overwrite unless `-f`/`--force`).
+  - `minbit report.pdf.mbit` → auto-strips `.mbit` to restore `report.pdf` (with overwrite protection).
+  - `minbit my_folder/` → streams a deterministic POSIX USTAR/PAX TAR directly into `my_folder.tar.mbit` with **zero temporary `.tar` file on disk** and bounded RAM.
+  - `minbit my_folder.tar.mbit [-C out_dir/]` → safely extracts `.tar.mbit` archives with full `--max-out-mb` anti-zip-bomb enforcement.
+  - Added `-f`/`--force`, `-o`/`--output`, `-C`/`--out-dir`, `-d`/`--decompress`, and `-x`/`--untar` flags while keeping **100% backward compatibility** for pipe redirection (`minbit c file > out.mbit` and `minbit d a.tar.mbit | tar xf -`).
+- **Deterministic & Solid-Archive-Friendly Streaming POSIX USTAR/PAX TAR** (`src/core/tar_stream.hpp`, `python/minbit/_tar.py`):
+  - Sorts directories lexicographically and groups regular files by `(lowercase extension, path)` for deterministic hashes and stronger cross-file Context Mixing compression.
+  - Supports long (>100-byte) paths, full UTF-8 filenames, and >8 GiB files via POSIX PAX `'x'` headers, remaining **100% readable by BSD/GNU `tar`**.
+  - **Security-Hardened Extraction**: blocks Zip-Slip (`../`), absolute & Windows drive paths, symlink escapes, 2-entry symlink-component traversal, dangerous device/FIFO nodes, and accidental overwrites.
+- **Python High-Level Directory API**:
+  - Added `minbit.compress_dir()`, `minbit.extract_dir()`, and `minbit.ExtractStats` in `python/minbit/__init__.py`.
+- **100% Bitstream Compatible**: Format `.mbit` v3 is unchanged; levels `0..4` remain bit-for-bit identical to `v3.0.0`–`v3.3.0`.
+
 ## [3.3.0] - 2026-12-06
 
 ### Unified CLI Parity (`pip install minbit` == C++ CLI)

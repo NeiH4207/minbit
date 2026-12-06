@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "codec/minbit_codec.hpp"
+#include "core/tar_stream.hpp"
 
 namespace {
 
@@ -21,6 +23,59 @@ protected:
     std::streamsize xsputn(const char*, std::streamsize n) override { return n; }
     int_type overflow(int_type c) override { return traits_type::not_eof(c); }
 };
+
+bool ends_with_ci(const std::string& s, const std::string& suffix) {
+    if (s.size() < suffix.size()) return false;
+    const size_t off = s.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[off + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string strip_trailing_slashes(std::string p) {
+    while (p.size() > 1 && (p.back() == '/' || p.back() == '\\')) {
+        p.pop_back();
+    }
+    return p;
+}
+
+std::string default_compress_out(const std::string& in_path, bool is_dir) {
+    if (!is_dir) {
+        return in_path + ".mbit";
+    }
+    std::string base = strip_trailing_slashes(in_path);
+    if (base.empty() || base == "." || base == "..") {
+        std::error_code ec;
+        auto canon = std::filesystem::weakly_canonical(in_path, ec);
+        std::string nm = (!ec && !canon.filename().empty())
+                             ? minbit::tar_detail::path_to_utf8(canon.filename())
+                             : "archive";
+        return nm + ".tar.mbit";
+    }
+    return base + ".tar.mbit";
+}
+
+std::string default_decompress_out(const std::string& in_path) {
+    if (ends_with_ci(in_path, ".mbit") && in_path.size() > 5u) {
+        return in_path.substr(0, in_path.size() - 5u);
+    }
+    throw std::runtime_error(
+        "Cannot infer output filename for '" + in_path +
+        "' (does not end with .mbit); specify explicit output path or '-'");
+}
+
+void check_no_overwrite(const std::string& path, bool force) {
+    if (force || path == "-") return;
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec)) {
+        throw std::runtime_error(
+            "Refusing to overwrite existing file '" + path + "' (pass -f/--force to overwrite)");
+    }
+}
 
 std::string format_eta(double sec) {
     if (sec < 0.0) sec = 0.0;
@@ -126,20 +181,25 @@ const char* transform_name(minbit::TransformId tid) {
 
 void print_usage() {
     std::cerr
-        << "MinBit v3.3.0 — Cross-Platform Streaming Minimum-Bit Lossless Compressor ["
+        << "MinBit v3.4.0 — Cross-Platform Streaming Minimum-Bit Lossless Compressor ["
         << minbit::active_simd_name() << ", " << minbit::MinBitCodec::resolve_threads(0)
         << " HW threads]\n"
         << "Usage:\n"
-        << "  minbit c [-0|-1|-2|-3|-4] [-T <N>] [--block-kb <N>] [--mem-mb <N>] [-q] [input|-] [output|-]\n"
-        << "  minbit d [-T <N>] [--max-out-mb <N>] [--mem-mb <N>] [-q] [input|-] [output|-]\n"
+        << "  minbit [options] <file|dir>              Auto-compress to <file>.mbit or <dir>.tar.mbit\n"
+        << "  minbit [options] <file.mbit|.tar.mbit>   Auto-decompress file or safely extract .tar.mbit\n"
+        << "  minbit c [-0..-4] [-T <N>] [--mem-mb <N>] [-f] [input|dir|-] [output|-]\n"
+        << "  minbit d [-T <N>] [--max-out-mb <N>] [-C <dir>] [--untar] [-f] [input|-] [output|-]\n"
         << "  minbit t [-T <N>] [--max-out-mb <N>] [--mem-mb <N>] <input.mbit|->\n"
-        << "  minbit bench [-0|-1|-2|-3|-4] [-T <N>] [--block-kb <N>] [--mem-mb <N>] [--json] <input>\n"
-        << "  minbit analyze [-1|-2|-3|-4] [--no-transform] <input>\n"
+        << "  minbit bench [-0..-4] [-T <N>] [--block-kb <N>] [--mem-mb <N>] [--json] <input>\n"
+        << "  minbit analyze [-1..-4] [--no-transform] <input>\n"
         << "  minbit --version\n"
         << "\n"
-        << "Streaming pipes:\n"
+        << "Examples:\n"
+        << "  minbit report.pdf                        -> creates report.pdf.mbit (keeps original)\n"
+        << "  minbit -0 -T0 my_folder/                 -> streams POSIX TAR -> my_folder.tar.mbit\n"
+        << "  minbit my_folder.tar.mbit -C restored/   -> safely extracts into restored/\n"
         << "  tar cf - dir | minbit c -0 -T0 > dir.tar.mbit\n"
-        << "  minbit d < dir.tar.mbit | tar xf -\n"
+        << "  minbit d dir.tar.mbit - | tar xf -\n"
         << "\n"
         << "Levels:\n"
         << "  -0   Fast-CM (~16 MB RAM/thread, ~3x faster single-core)\n"
@@ -148,14 +208,26 @@ void print_usage() {
         << "  -3   Maximum Minimum-Bit (~224 MB RAM/thread, 32 MiB block)\n"
         << "  -4   Ultra 64 MiB Archival (~740 MB RAM/thread, 64 MiB block for enwik8/enwik9)\n"
         << "Options:\n"
-        << "  -T 1             Single continuous stream (absolute best ratio, default)\n"
-        << "  -T 0 / -T <N>    Parallel streaming across all / N CPU cores (auto RAM-safe on -T0)\n"
+        << "  -T 1             Single continuous stream (absolute best ratio, default for c)\n"
+        << "  -T 0 / -T <N>    Parallel streaming across all / N CPU cores (cgroup RAM-safe on -T0)\n"
+        << "  -f / --force     Allow overwriting existing files on auto-output or TAR extraction\n"
+        << "  -o / --output P  Explicit output path (shorthand mode)\n"
+        << "  -C / --out-dir D Destination directory for .tar.mbit extraction (default '.')\n"
+        << "  -d / --decompress Force decompression in shorthand mode\n"
+        << "  -x / --untar     Extract decompressed TAR stream into -C <dir>\n"
         << "  --mem-mb <N>     Cap total worker RAM budget in MiB (auto-scales thread count)\n"
         << "  --block-kb <N>   Explicit streaming block size in KiB (32..65536)\n"
         << "  --max-out-mb <N> Anti-zip-bomb maximum decoded output limit in MiB\n"
         << "  --progress       Force live progress/ETA on stderr (auto on interactive TTY)\n"
         << "  --no-progress    Disable live progress output\n"
         << "  -q / --quiet     Suppress summary and progress status output\n";
+}
+
+bool is_known_subcommand(const std::string& s) {
+    return s == "c" || s == "compress" ||
+           s == "d" || s == "decompress" ||
+           s == "t" || s == "test" ||
+           s == "bench" || s == "analyze";
 }
 
 }  // namespace
@@ -168,25 +240,41 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::string cmd = argv[1];
-    if (cmd == "-V" || cmd == "--version" || cmd == "version") {
-        std::cout << "minbit 3.3.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
+    const std::string first = argv[1];
+    if (first == "-V" || first == "--version" || first == "version") {
+        std::cout << "minbit 3.4.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
                   << ", simd=" << minbit::active_simd_name() << ")\n";
         return 0;
     }
-    if (cmd == "-h" || cmd == "--help") {
+    if (first == "-h" || first == "--help") {
         print_usage();
         return 0;
     }
+
+    bool shorthand = false;
+    std::string cmd;
+    int arg_start = 2;
+    if (is_known_subcommand(first)) {
+        cmd = first;
+    } else {
+        shorthand = true;
+        arg_start = 1;
+    }
+
     minbit::CompressOptions opt;
     minbit::DecompressOptions dopt;
     bool json_out = false;
     bool quiet = false;
     bool force_progress = false;
     bool no_progress = false;
+    bool force = false;
+    bool want_decompress = false;
+    bool want_untar = false;
+    std::string out_dir;
+    std::string explicit_out;
     std::vector<std::string> pos;
 
-    for (int i = 2; i < argc; ++i) {
+    for (int i = arg_start; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-0") opt.level = 0;
         else if (a == "-1") opt.level = 1;
@@ -214,7 +302,14 @@ int main(int argc, char** argv) {
         } else if (a == "--max-out-mb" && i + 1 < argc) {
             long long mb = std::atoll(argv[++i]);
             if (mb > 0) dopt.max_output_bytes = static_cast<uint64_t>(mb) * 1024ULL * 1024ULL;
-        } else if (a == "--no-transform") opt.auto_transform = false;
+        } else if ((a == "-C" || a == "--out-dir") && i + 1 < argc) {
+            out_dir = argv[++i];
+        } else if ((a == "-o" || a == "--output") && i + 1 < argc) {
+            explicit_out = argv[++i];
+        } else if (a == "-f" || a == "--force") force = true;
+        else if (a == "-d" || a == "--decompress") want_decompress = true;
+        else if (a == "-x" || a == "--untar") want_untar = true;
+        else if (a == "--no-transform") opt.auto_transform = false;
         else if (a == "--no-raw") opt.allow_raw_fallback = false;
         else if (a == "--json") json_out = true;
         else if (a == "--progress") {
@@ -224,11 +319,36 @@ int main(int argc, char** argv) {
             no_progress = true;
             force_progress = false;
         } else if (a == "-q" || a == "--quiet") quiet = true;
-        else if (a == "-h" || a == "--help") {
+        else if (a == "-V" || a == "--version") {
+            std::cout << "minbit 3.4.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
+                      << ", simd=" << minbit::active_simd_name() << ")\n";
+            return 0;
+        } else if (a == "-h" || a == "--help") {
             print_usage();
             return 0;
         } else {
             pos.push_back(a);
+        }
+    }
+
+    if (shorthand) {
+        if (pos.empty()) {
+            print_usage();
+            return 1;
+        }
+        if (want_decompress || want_untar || !out_dir.empty() || ends_with_ci(pos[0], ".mbit")) {
+            cmd = "d";
+        } else {
+            cmd = "c";
+        }
+    }
+
+    if (!explicit_out.empty()) {
+        if (pos.size() == 1) {
+            pos.push_back(explicit_out);
+        } else {
+            std::cerr << "Error: -o/--output requires exactly one input path\n";
+            return 1;
         }
     }
 
@@ -242,25 +362,55 @@ int main(int argc, char** argv) {
                 return 1;
             }
             const std::string in_path = (pos.size() >= 1) ? pos[0] : "-";
-            const std::string out_path = (pos.size() == 2) ? pos[1] : "-";
             const bool use_stdin = (in_path == "-");
+
+            std::error_code dir_ec;
+            const bool is_dir = !use_stdin && std::filesystem::is_directory(in_path, dir_ec);
+
+            std::string out_path;
+            bool auto_derived = false;
+            if (pos.size() == 2) {
+                out_path = pos[1];
+            } else if (use_stdin) {
+                out_path = "-";
+            } else if (shorthand || minbit::stdout_is_tty()) {
+                out_path = default_compress_out(in_path, is_dir);
+                auto_derived = true;
+            } else {
+                // Non-TTY stdout with explicit `minbit c file` preserves `minbit c file > out.mbit`
+                out_path = "-";
+            }
             const bool use_stdout = (out_path == "-");
+            if (auto_derived) {
+                check_no_overwrite(out_path, force);
+            }
 
             std::ifstream fin;
-            if (!use_stdin) {
+            std::unique_ptr<minbit::TarInputStreamBuf> tar_in_buf;
+            std::unique_ptr<std::istream> tar_in_stream;
+            size_t tar_entries = 0;
+
+            if (is_dir) {
+                tar_in_buf = std::make_unique<minbit::TarInputStreamBuf>(in_path);
+                opt.known_input_size = tar_in_buf->total_bytes();
+                tar_entries = tar_in_buf->entry_count();
+                tar_in_stream = std::make_unique<std::istream>(tar_in_buf.get());
+            } else if (!use_stdin) {
                 fin.open(in_path, std::ios::binary);
                 if (!fin) throw std::runtime_error("Cannot open input file: " + in_path);
                 std::error_code ec;
                 auto fsz = std::filesystem::file_size(in_path, ec);
                 if (!ec) opt.known_input_size = static_cast<uint64_t>(fsz);
             }
+
             std::ofstream fout;
             if (!use_stdout) {
                 fout.open(out_path, std::ios::binary | std::ios::trunc);
                 if (!fout) throw std::runtime_error("Cannot open output file: " + out_path);
             }
 
-            std::istream& in_s = use_stdin ? std::cin : static_cast<std::istream&>(fin);
+            std::istream& in_s = is_dir ? *tar_in_stream
+                                        : (use_stdin ? std::cin : static_cast<std::istream&>(fin));
             std::ostream& out_s = use_stdout ? std::cout : static_cast<std::ostream&>(fout);
 
             CliProgress prog("compress", show_progress);
@@ -272,7 +422,6 @@ int main(int argc, char** argv) {
             prog.finish();
 
             if (!quiet) {
-                // Never pollute stdout when writing compressed binary bytes to stdout!
                 std::ostream& log = use_stdout ? std::cerr : std::cout;
                 double ratio = stats.original_size > 0
                                    ? (100.0 * static_cast<double>(stats.compressed_size) /
@@ -289,8 +438,12 @@ int main(int argc, char** argv) {
                     << std::setprecision(2) << mbps << " MB/s, L" << opt.level
                     << ", blocks=" << stats.num_blocks << ", T=" << stats.threads_used
                     << ", simd=" << minbit::active_simd_name()
-                    << ", transform=" << transform_name(stats.transform)
-                    << (stats.raw_fallback ? ", RAW" : "") << ")\n";
+                    << ", transform=" << transform_name(stats.transform);
+                if (is_dir) log << ", tar_entries=" << tar_entries;
+                if (stats.raw_fallback) log << ", RAW";
+                log << ")";
+                if (auto_derived) log << " -> " << out_path;
+                log << "\n";
             }
         } else if (cmd == "d" || cmd == "decompress") {
             if (pos.size() > 2) {
@@ -298,45 +451,107 @@ int main(int argc, char** argv) {
                 return 1;
             }
             const std::string in_path = (pos.size() >= 1) ? pos[0] : "-";
-            const std::string out_path = (pos.size() == 2) ? pos[1] : "-";
             const bool use_stdin = (in_path == "-");
-            const bool use_stdout = (out_path == "-");
+
+            bool extract_tar = false;
+            std::string out_path;
+            bool auto_derived = false;
+
+            if (pos.size() == 2) {
+                if (want_untar || !out_dir.empty()) {
+                    throw std::runtime_error(
+                        "Cannot combine explicit output file with --untar/-C (use -C <dir>)");
+                }
+                out_path = pos[1];
+            } else if (want_untar || !out_dir.empty()) {
+                extract_tar = true;
+            } else if (use_stdin) {
+                out_path = "-";
+            } else if (shorthand || minbit::stdout_is_tty()) {
+                if (ends_with_ci(in_path, ".tar.mbit")) {
+                    extract_tar = true;
+                } else {
+                    out_path = default_decompress_out(in_path);
+                    auto_derived = true;
+                }
+            } else {
+                // Non-TTY stdout with explicit `minbit d file.mbit` preserves `minbit d x | tar xf -`
+                out_path = "-";
+            }
+
+            if (auto_derived) {
+                check_no_overwrite(out_path, force);
+            }
 
             std::ifstream fin;
             if (!use_stdin) {
                 fin.open(in_path, std::ios::binary);
                 if (!fin) throw std::runtime_error("Cannot open input file: " + in_path);
             }
-            std::ofstream fout;
-            if (!use_stdout) {
-                fout.open(out_path, std::ios::binary | std::ios::trunc);
-                if (!fout) throw std::runtime_error("Cannot open output file: " + out_path);
-            }
-
             std::istream& in_s = use_stdin ? std::cin : static_cast<std::istream&>(fin);
-            std::ostream& out_s = use_stdout ? std::cout : static_cast<std::ostream&>(fout);
 
-            CliProgress prog("decompress", show_progress);
-            if (show_progress) {
-                dopt.on_progress = [&](uint64_t done, uint64_t tot) { prog.update(done, tot); };
-            }
-            minbit::DecompressStats dstats;
-            minbit::MinBitCodec::decompress_stream(in_s, out_s, dopt, &dstats);
-            prog.finish();
+            if (extract_tar) {
+                const std::string dest = out_dir.empty() ? "." : out_dir;
+                minbit::TarExtractStreamBuf tar_out_buf(dest, force);
+                std::ostream tar_out(&tar_out_buf);
+                tar_out.exceptions(std::ios::badbit);
 
-            if (!quiet) {
-                std::ostream& log = use_stdout ? std::cerr : std::cout;
-                double mbps = dstats.elapsed_ms > 0.0
-                                  ? (static_cast<double>(dstats.restored_size) / 1048576.0) /
-                                        (dstats.elapsed_ms / 1000.0)
-                                  : 0.0;
-                log << std::fixed << std::setprecision(1)
-                    << "Decompressed " << dstats.compressed_size << " -> " << dstats.restored_size
-                    << " bytes in " << dstats.elapsed_ms << " ms (" << std::setprecision(2)
-                    << mbps << " MB/s, blocks=" << dstats.num_blocks
-                    << ", T=" << dstats.threads_used << ", XXH64=0x" << std::hex << std::uppercase
-                    << std::setw(16) << std::setfill('0') << dstats.stream_xxh64
-                    << std::dec << " OK)\n";
+                CliProgress prog("extract", show_progress);
+                if (show_progress) {
+                    dopt.on_progress = [&](uint64_t done, uint64_t tot) { prog.update(done, tot); };
+                }
+                minbit::DecompressStats dstats;
+                minbit::MinBitCodec::decompress_stream(in_s, tar_out, dopt, &dstats);
+                tar_out_buf.finish();
+                prog.finish();
+
+                if (!quiet) {
+                    double mbps = dstats.elapsed_ms > 0.0
+                                      ? (static_cast<double>(dstats.restored_size) / 1048576.0) /
+                                            (dstats.elapsed_ms / 1000.0)
+                                      : 0.0;
+                    std::cout << std::fixed << std::setprecision(1)
+                              << "Extracted " << tar_out_buf.files_extracted() << " files, "
+                              << tar_out_buf.dirs_extracted() << " dirs into " << dest
+                              << " (" << dstats.compressed_size << " -> " << dstats.restored_size
+                              << " bytes in " << dstats.elapsed_ms << " ms, "
+                              << std::setprecision(2) << mbps << " MB/s, T=" << dstats.threads_used
+                              << ", XXH64=0x" << std::hex << std::uppercase << std::setw(16)
+                              << std::setfill('0') << dstats.stream_xxh64 << std::dec << " OK)\n";
+                }
+            } else {
+                const bool use_stdout = (out_path == "-");
+                std::ofstream fout;
+                if (!use_stdout) {
+                    fout.open(out_path, std::ios::binary | std::ios::trunc);
+                    if (!fout) throw std::runtime_error("Cannot open output file: " + out_path);
+                }
+                std::ostream& out_s = use_stdout ? std::cout : static_cast<std::ostream&>(fout);
+
+                CliProgress prog("decompress", show_progress);
+                if (show_progress) {
+                    dopt.on_progress = [&](uint64_t done, uint64_t tot) { prog.update(done, tot); };
+                }
+                minbit::DecompressStats dstats;
+                minbit::MinBitCodec::decompress_stream(in_s, out_s, dopt, &dstats);
+                prog.finish();
+
+                if (!quiet) {
+                    std::ostream& log = use_stdout ? std::cerr : std::cout;
+                    double mbps = dstats.elapsed_ms > 0.0
+                                      ? (static_cast<double>(dstats.restored_size) / 1048576.0) /
+                                            (dstats.elapsed_ms / 1000.0)
+                                      : 0.0;
+                    log << std::fixed << std::setprecision(1)
+                        << "Decompressed " << dstats.compressed_size << " -> "
+                        << dstats.restored_size << " bytes in " << dstats.elapsed_ms << " ms ("
+                        << std::setprecision(2) << mbps << " MB/s, blocks=" << dstats.num_blocks
+                        << ", T=" << dstats.threads_used << ", XXH64=0x" << std::hex
+                        << std::uppercase << std::setw(16) << std::setfill('0')
+                        << dstats.stream_xxh64 << std::dec << " OK)";
+                    if (auto_derived) log << " -> " << out_path;
+                    log << "\n";
+                }
             }
         } else if (cmd == "t" || cmd == "test") {
             if (pos.size() > 1) {

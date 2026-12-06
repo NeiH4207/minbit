@@ -1,24 +1,27 @@
 """Command-line interface via `minbit` console script or `python -m minbit`.
 
-Maintains strict behavioral & flag parity with the native C++ `minbit` CLI:
-  - Same default thread counts (`c`: `-T 1` single stream for best ratio; `d`/`t`: `-T 0` auto)
-  - Same presets (`-0`..`-4`), `--block-kb`, `--mem-mb`, `--max-out-mb`, `--no-transform`, `--no-raw`
-  - Same live TTY progress/ETA on stderr (`--progress` / `--no-progress` / `-q`)
-  - Same `c`, `d`, `t`, and `bench [--json]` subcommands + `-` binary pipe support
+Maintains 100% behavioral & flag parity with the native C++ `minbit` CLI:
+  - Shorthand mode: `minbit file.ext` -> `file.ext.mbit`, `minbit dir/` -> `dir.tar.mbit`,
+    `minbit file.mbit` -> `file`, `minbit dir.tar.mbit [-C out/]` -> safely extracts directory
+  - Explicit subcommands: `c`/`compress`, `d`/`decompress`, `t`/`test`, `bench [--json]`
+  - Safe overwrite protection (`-f`/`--force`) on auto-derived outputs & TAR extraction
+  - Preserves 100% pipe backward compatibility (`minbit c file > out.mbit`, `minbit d a | tar xf -`)
 """
 
 from __future__ import annotations
 
-import argparse
 import builtins
 import io
 import json
+import os
 import sys
 import time
 from contextlib import ExitStack
+from pathlib import Path
 from typing import Optional
 
 import minbit
+from minbit._tar import TarDirStream, extract_tar_stream
 
 
 class _NullWriter:
@@ -90,6 +93,13 @@ class _CliProgress:
             self._last_len = 0
 
 
+def _stdout_is_tty() -> bool:
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _stderr_is_tty() -> bool:
     try:
         return bool(sys.stderr.isatty())
@@ -97,147 +107,383 @@ def _stderr_is_tty() -> bool:
         return False
 
 
-def _add_level_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("-l", "--level", type=int, default=2, choices=range(0, 5), help="Preset 0..4 (default 2)")
-    parser.add_argument("-0", dest="level", action="store_const", const=0, help="Fast-CM preset (~16 MB/thread)")
-    parser.add_argument("-1", dest="level", action="store_const", const=1, help="Balanced preset (~24 MB/thread)")
-    parser.add_argument("-2", dest="level", action="store_const", const=2, help="Default High preset (~68 MB/thread)")
-    parser.add_argument("-3", dest="level", action="store_const", const=3, help="Maximum preset (~224 MB/thread)")
-    parser.add_argument("-4", dest="level", action="store_const", const=4, help="Ultra 64 MiB preset (~740 MB/thread)")
+def _ends_with_ci(s: str, suffix: str) -> bool:
+    return s.lower().endswith(suffix.lower())
 
 
-def _add_progress_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--progress", action="store_true", help="Force live progress/ETA on stderr")
-    parser.add_argument("--no-progress", action="store_true", help="Disable live progress output")
-    parser.add_argument("-q", "--quiet", action="store_true", help="Suppress summary and progress output")
+def _strip_trailing_slashes(p: str) -> str:
+    while len(p) > 1 and p[-1] in ("/", "\\"):
+        p = p[:-1]
+    return p
+
+
+def _default_compress_out(in_path: str, is_dir: bool) -> str:
+    if not is_dir:
+        return f"{in_path}.mbit"
+    base = _strip_trailing_slashes(in_path)
+    if not base or base in (".", ".."):
+        nm = Path(in_path).resolve().name or "archive"
+        return f"{nm}.tar.mbit"
+    return f"{base}.tar.mbit"
+
+
+def _default_decompress_out(in_path: str) -> str:
+    if _ends_with_ci(in_path, ".mbit") and len(in_path) > 5:
+        return in_path[:-5]
+    raise minbit.MinBitInvalidArgError(
+        -1,
+        f"Cannot infer output filename for '{in_path}' (does not end with .mbit); "
+        "specify explicit output path or '-'",
+    )
+
+
+def _check_no_overwrite(path: str, force: bool) -> None:
+    if force or path == "-":
+        return
+    if os.path.exists(path):
+        raise FileExistsError(
+            f"Refusing to overwrite existing file '{path}' (pass -f/--force to overwrite)"
+        )
+
+
+def _print_usage() -> None:
+    print(
+        f"MinBit v{minbit.version()} — Cross-Platform Streaming Minimum-Bit Lossless Compressor "
+        f"[{minbit.simd_backend()}]\n"
+        "Usage:\n"
+        "  minbit [options] <file|dir>              Auto-compress to <file>.mbit or <dir>.tar.mbit\n"
+        "  minbit [options] <file.mbit|.tar.mbit>   Auto-decompress file or safely extract .tar.mbit\n"
+        "  minbit c [-0..-4] [-T <N>] [--mem-mb <N>] [-f] [input|dir|-] [output|-]\n"
+        "  minbit d [-T <N>] [--max-out-mb <N>] [-C <dir>] [--untar] [-f] [input|-] [output|-]\n"
+        "  minbit t [-T <N>] [--max-out-mb <N>] [--mem-mb <N>] <input.mbit|->\n"
+        "  minbit bench [-0..-4] [-T <N>] [--block-kb <N>] [--mem-mb <N>] [--json] <input>\n"
+        "  minbit --version\n"
+        "\n"
+        "Options:\n"
+        "  -0..-4 / -l <N>  Preset level (default -2)\n"
+        "  -T 1 / -T 0 / N  Threads (1 = single stream default for c; 0 = auto RAM-safe)\n"
+        "  -f / --force     Allow overwriting existing files on auto-output or TAR extraction\n"
+        "  -o / --output P  Explicit output path (shorthand mode)\n"
+        "  -C / --out-dir D Destination directory for .tar.mbit extraction (default '.')\n"
+        "  -d / --decompress Force decompression in shorthand mode\n"
+        "  -x / --untar     Extract decompressed TAR stream into -C <dir>\n"
+        "  --mem-mb <N>     Cap total worker RAM budget in MiB\n"
+        "  --block-kb <N>   Explicit streaming block size in KiB (32..65536)\n"
+        "  --max-out-mb <N> Anti-zip-bomb maximum decoded output limit in MiB\n"
+        "  --progress / --no-progress / -q",
+        file=sys.stderr,
+    )
+
+
+_SUBCOMMANDS = {"c", "compress", "d", "decompress", "t", "test", "bench"}
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    ap = argparse.ArgumentParser(
-        prog="minbit",
-        description="MinBit v3 lossless compressor (native libminbit CLI)",
-    )
-    ap.add_argument("-V", "--version", action="store_true", help="Print version and SIMD backend")
-    sub = ap.add_subparsers(dest="cmd")
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if not raw_args:
+        _print_usage()
+        return 1
 
-    pc = sub.add_parser("c", aliases=["compress"], help="Compress file or stdin/stdout pipe ('-')")
-    pc.add_argument("src", nargs="?", default="-", help="Input file path (default '-' = stdin)")
-    pc.add_argument("dst", nargs="?", default="-", help="Output .mbit path (default '-' = stdout)")
-    _add_level_flags(pc)
-    pc.add_argument("-T", "--threads", type=int, default=1, help="Threads (1 = single stream default; 0 = auto RAM-safe)")
-    pc.add_argument("--block-kb", type=int, default=0, help="Explicit streaming block size in KiB (32..65536)")
-    pc.add_argument("--mem-mb", type=int, default=0, help="Cap total worker RAM budget in MiB")
-    pc.add_argument("--no-transform", action="store_true", help="Disable automatic BCJ ARM64/x86 filter")
-    pc.add_argument("--no-raw", action="store_true", help="Disable incompressible RAW block fallback")
-    _add_progress_flags(pc)
-
-    pd = sub.add_parser("d", aliases=["decompress"], help="Decompress .mbit file or stdin/stdout pipe ('-')")
-    pd.add_argument("src", nargs="?", default="-", help="Input .mbit path (default '-' = stdin)")
-    pd.add_argument("dst", nargs="?", default="-", help="Output restored file path (default '-' = stdout)")
-    pd.add_argument("-T", "--threads", type=int, default=0, help="Worker threads (0 = auto RAM-safe)")
-    pd.add_argument("--max-out-mb", type=int, default=0, help="Anti-zip-bomb output cap in MiB")
-    pd.add_argument("--mem-mb", type=int, default=0, help="Cap total worker RAM budget in MiB")
-    _add_progress_flags(pd)
-
-    pt = sub.add_parser("t", aliases=["test"], help="Verify .mbit archive integrity (file or stdin '-')")
-    pt.add_argument("src", nargs="?", default="-", help="Input .mbit path (default '-' = stdin)")
-    pt.add_argument("-T", "--threads", type=int, default=0, help="Worker threads (0 = auto RAM-safe)")
-    pt.add_argument("--max-out-mb", type=int, default=0, help="Anti-zip-bomb output cap in MiB")
-    pt.add_argument("--mem-mb", type=int, default=0, help="Cap total worker RAM budget in MiB")
-    _add_progress_flags(pt)
-
-    pb = sub.add_parser("bench", help="Benchmark round-trip compress + verify on a file")
-    pb.add_argument("src", help="Input file path")
-    _add_level_flags(pb)
-    pb.add_argument("-T", "--threads", type=int, default=1, help="Threads (1 = single stream default; 0 = auto)")
-    pb.add_argument("--block-kb", type=int, default=0, help="Explicit streaming block size in KiB (32..65536)")
-    pb.add_argument("--mem-mb", type=int, default=0, help="Cap total worker RAM budget in MiB")
-    pb.add_argument("--no-transform", action="store_true", help="Disable automatic BCJ ARM64/x86 filter")
-    pb.add_argument("--no-raw", action="store_true", help="Disable incompressible RAW block fallback")
-    pb.add_argument("--json", action="store_true", dest="json_out", help="Output machine-readable JSON")
-
-    args = ap.parse_args(argv)
-    if args.version:
+    first = raw_args[0]
+    if first in ("-V", "--version", "version"):
         print(f"minbit {minbit.version()} (format v{minbit.format_version()}, simd={minbit.simd_backend()})")
         return 0
+    if first in ("-h", "--help"):
+        _print_usage()
+        return 0
+
+    if first in _SUBCOMMANDS:
+        shorthand = False
+        cmd = first
+        idx = 1
+    else:
+        shorthand = True
+        cmd = ""
+        idx = 0
+
+    level = 2
+    threads_c = 1
+    threads_d = 0
+    block_kb = 0
+    mem_mb = 0
+    max_out_mb = 0
+    auto_transform = True
+    allow_raw_fallback = True
+    json_out = False
+    quiet = False
+    force_progress = False
+    no_progress = False
+    force = False
+    want_decompress = False
+    want_untar = False
+    out_dir = ""
+    explicit_out = ""
+    pos: list[str] = []
 
     try:
-        if args.cmd in ("c", "compress"):
-            use_stdin = args.src == "-"
-            use_stdout = args.dst == "-"
-            bsz = args.block_kb * 1024 if args.block_kb >= 32 else 0
-            mem_bytes = args.mem_mb * 1024 * 1024 if args.mem_mb > 0 else 0
-            show_prog = not args.quiet and (args.progress or (not args.no_progress and _stderr_is_tty()))
+        while idx < len(raw_args):
+            a = raw_args[idx]
+            if a in ("-0", "-1", "-2", "-3", "-4"):
+                level = int(a[1])
+            elif a in ("-l", "--level") and idx + 1 < len(raw_args):
+                idx += 1
+                level = int(raw_args[idx])
+            elif a in ("-T", "--threads") and idx + 1 < len(raw_args):
+                idx += 1
+                t = int(raw_args[idx])
+                threads_c = t
+                threads_d = t
+            elif a.startswith("-T") and len(a) > 2:
+                t = int(a[2:])
+                threads_c = t
+                threads_d = t
+            elif a == "--block-kb" and idx + 1 < len(raw_args):
+                idx += 1
+                block_kb = int(raw_args[idx])
+            elif a == "--mem-mb" and idx + 1 < len(raw_args):
+                idx += 1
+                mem_mb = int(raw_args[idx])
+            elif a == "--max-out-mb" and idx + 1 < len(raw_args):
+                idx += 1
+                max_out_mb = int(raw_args[idx])
+            elif a in ("-C", "--out-dir") and idx + 1 < len(raw_args):
+                idx += 1
+                out_dir = raw_args[idx]
+            elif a in ("-o", "--output") and idx + 1 < len(raw_args):
+                idx += 1
+                explicit_out = raw_args[idx]
+            elif a in ("-f", "--force"):
+                force = True
+            elif a in ("-d", "--decompress"):
+                want_decompress = True
+            elif a in ("-x", "--untar"):
+                want_untar = True
+            elif a == "--no-transform":
+                auto_transform = False
+            elif a == "--no-raw":
+                allow_raw_fallback = False
+            elif a == "--json":
+                json_out = True
+            elif a == "--progress":
+                force_progress = True
+                no_progress = False
+            elif a == "--no-progress":
+                no_progress = True
+                force_progress = False
+            elif a in ("-q", "--quiet"):
+                quiet = True
+            elif a in ("-V", "--version"):
+                print(f"minbit {minbit.version()} (format v{minbit.format_version()}, simd={minbit.simd_backend()})")
+                return 0
+            elif a in ("-h", "--help"):
+                _print_usage()
+                return 0
+            else:
+                pos.append(a)
+            idx += 1
+    except ValueError as exc:
+        print(f"Error: invalid numeric flag argument ({exc})", file=sys.stderr)
+        return 1
+
+    if shorthand:
+        if not pos:
+            _print_usage()
+            return 1
+        if want_decompress or want_untar or out_dir or _ends_with_ci(pos[0], ".mbit"):
+            cmd = "d"
+        else:
+            cmd = "c"
+
+    if explicit_out:
+        if len(pos) == 1:
+            pos.append(explicit_out)
+        else:
+            print("Error: -o/--output requires exactly one input path", file=sys.stderr)
+            return 1
+
+    show_prog = not quiet and not json_out and (force_progress or (not no_progress and _stderr_is_tty()))
+    bsz = block_kb * 1024 if block_kb >= 32 else 0
+    mem_bytes = mem_mb * 1024 * 1024 if mem_mb > 0 else 0
+    max_out = max_out_mb * 1024 * 1024 if max_out_mb > 0 else 0
+
+    try:
+        if cmd in ("c", "compress"):
+            if len(pos) > 2:
+                _print_usage()
+                return 1
+            in_path = pos[0] if len(pos) >= 1 else "-"
+            use_stdin = in_path == "-"
+            is_dir = (not use_stdin) and os.path.isdir(in_path)
+
+            auto_derived = False
+            if len(pos) == 2:
+                out_path = pos[1]
+            elif use_stdin:
+                out_path = "-"
+            elif shorthand or _stdout_is_tty():
+                out_path = _default_compress_out(in_path, is_dir)
+                auto_derived = True
+            else:
+                out_path = "-"
+
+            use_stdout = out_path == "-"
+            if auto_derived:
+                _check_no_overwrite(out_path, force)
+
             prog = _CliProgress("compress", show_prog)
+            tar_entries = 0
             try:
-                if not use_stdin and not use_stdout:
+                if is_dir:
+                    tar_stream = TarDirStream(in_path)
+                    tar_entries = tar_stream.entry_count
+                    tot_hint = tar_stream.total_bytes
+                    cb = (lambda d, _t: prog(d, tot_hint)) if show_prog else None
+                    try:
+                        with ExitStack() as stack:
+                            out_f = sys.stdout.buffer if use_stdout else stack.enter_context(builtins.open(out_path, "wb"))
+                            st = minbit.compress_stream(
+                                tar_stream,  # type: ignore[arg-type]
+                                out_f,
+                                level=level,
+                                threads=threads_c,
+                                block_size=bsz,
+                                auto_transform=auto_transform,
+                                allow_raw_fallback=allow_raw_fallback,
+                                max_memory_bytes=mem_bytes,
+                                on_progress=cb,
+                            )
+                            out_f.flush()
+                    finally:
+                        tar_stream.close()
+                elif not use_stdin and not use_stdout:
                     st = minbit.compress_file(
-                        args.src,
-                        args.dst,
-                        level=args.level,
-                        threads=args.threads,
+                        in_path,
+                        out_path,
+                        level=level,
+                        threads=threads_c,
                         block_size=bsz,
-                        auto_transform=not args.no_transform,
-                        allow_raw_fallback=not args.no_raw,
+                        auto_transform=auto_transform,
+                        allow_raw_fallback=allow_raw_fallback,
                         max_memory_bytes=mem_bytes,
                         on_progress=prog if show_prog else None,
                     )
                 else:
                     with ExitStack() as stack:
-                        in_f = sys.stdin.buffer if use_stdin else stack.enter_context(builtins.open(args.src, "rb"))
-                        out_f = sys.stdout.buffer if use_stdout else stack.enter_context(builtins.open(args.dst, "wb"))
+                        in_f = sys.stdin.buffer if use_stdin else stack.enter_context(builtins.open(in_path, "rb"))
+                        out_f = sys.stdout.buffer if use_stdout else stack.enter_context(builtins.open(out_path, "wb"))
                         st = minbit.compress_stream(
                             in_f,
                             out_f,
-                            level=args.level,
-                            threads=args.threads,
+                            level=level,
+                            threads=threads_c,
                             block_size=bsz,
-                            auto_transform=not args.no_transform,
-                            allow_raw_fallback=not args.no_raw,
+                            auto_transform=auto_transform,
+                            allow_raw_fallback=allow_raw_fallback,
                             max_memory_bytes=mem_bytes,
                             on_progress=prog if show_prog else None,
                         )
                         out_f.flush()
             finally:
                 prog.finish()
-            if not args.quiet:
+
+            if not quiet:
                 log = sys.stderr if use_stdout else sys.stdout
                 mbps = (st.original_size / 1048576.0) / (st.elapsed_ms / 1000.0) if st.elapsed_ms > 0.0 else 0.0
-                raw_tag = ", RAW" if st.raw_fallback else ""
+                extra = f", tar_entries={tar_entries}" if is_dir else ""
+                if st.raw_fallback:
+                    extra += ", RAW"
+                tail = f" -> {out_path}" if auto_derived else ""
                 print(
                     f"Compressed {st.original_size} -> {st.compressed_size} bytes "
                     f"({100.0 * st.ratio:.2f}%, {st.bits_per_byte:.4f} bpb) in {st.elapsed_ms:.1f} ms "
-                    f"({mbps:.2f} MB/s, L{args.level}, blocks={st.num_blocks}, T={st.threads_used}, "
-                    f"simd={minbit.simd_backend()}, transform={st.transform}{raw_tag})",
+                    f"({mbps:.2f} MB/s, L{level}, blocks={st.num_blocks}, T={st.threads_used}, "
+                    f"simd={minbit.simd_backend()}, transform={st.transform}{extra}){tail}",
                     file=log,
                 )
             return 0
 
-        if args.cmd in ("d", "decompress"):
-            use_stdin = args.src == "-"
-            use_stdout = args.dst == "-"
-            max_out = args.max_out_mb * 1024 * 1024 if args.max_out_mb > 0 else 0
-            mem_bytes = args.mem_mb * 1024 * 1024 if args.mem_mb > 0 else 0
-            show_prog = not args.quiet and (args.progress or (not args.no_progress and _stderr_is_tty()))
+        if cmd in ("d", "decompress"):
+            if len(pos) > 2:
+                _print_usage()
+                return 1
+            in_path = pos[0] if len(pos) >= 1 else "-"
+            use_stdin = in_path == "-"
+
+            extract_tar = False
+            out_path = ""
+            auto_derived = False
+
+            if len(pos) == 2:
+                if want_untar or out_dir:
+                    raise minbit.MinBitInvalidArgError(
+                        -1, "Cannot combine explicit output file with --untar/-C (use -C <dir>)"
+                    )
+                out_path = pos[1]
+            elif want_untar or out_dir:
+                extract_tar = True
+            elif use_stdin:
+                out_path = "-"
+            elif shorthand or _stdout_is_tty():
+                if _ends_with_ci(in_path, ".tar.mbit"):
+                    extract_tar = True
+                else:
+                    out_path = _default_decompress_out(in_path)
+                    auto_derived = True
+            else:
+                out_path = "-"
+
+            if auto_derived:
+                _check_no_overwrite(out_path, force)
+
+            if extract_tar:
+                dest = out_dir or "."
+                prog = _CliProgress("extract", show_prog)
+                try:
+                    src_arg = sys.stdin.buffer if use_stdin else in_path
+                    est = minbit.extract_dir(
+                        src_arg,
+                        dest,
+                        force=force,
+                        threads=threads_d,
+                        max_output_bytes=max_out,
+                        max_memory_bytes=mem_bytes,
+                        on_progress=prog if show_prog else None,
+                    )
+                finally:
+                    prog.finish()
+                if not quiet:
+                    st = est.stats
+                    if st is not None:
+                        mbps = (st.original_size / 1048576.0) / (st.elapsed_ms / 1000.0) if st.elapsed_ms > 0.0 else 0.0
+                        print(
+                            f"Extracted {est.files} files, {est.dirs} dirs into {dest} "
+                            f"({st.compressed_size} -> {st.original_size} bytes in {st.elapsed_ms:.1f} ms, "
+                            f"{mbps:.2f} MB/s, T={st.threads_used}, XXH64=0x{st.stream_xxh64:016X} OK)"
+                        )
+                    else:
+                        print(f"Extracted {est.files} files, {est.dirs} dirs into {dest}")
+                return 0
+
+            use_stdout = out_path == "-"
             prog = _CliProgress("decompress", show_prog)
             try:
                 if not use_stdin and not use_stdout:
                     st = minbit.decompress_file(
-                        args.src,
-                        args.dst,
-                        threads=args.threads,
+                        in_path,
+                        out_path,
+                        threads=threads_d,
                         max_output_bytes=max_out,
                         max_memory_bytes=mem_bytes,
                         on_progress=prog if show_prog else None,
                     )
                 else:
                     with ExitStack() as stack:
-                        in_f = sys.stdin.buffer if use_stdin else stack.enter_context(builtins.open(args.src, "rb"))
-                        out_f = sys.stdout.buffer if use_stdout else stack.enter_context(builtins.open(args.dst, "wb"))
+                        in_f = sys.stdin.buffer if use_stdin else stack.enter_context(builtins.open(in_path, "rb"))
+                        out_f = sys.stdout.buffer if use_stdout else stack.enter_context(builtins.open(out_path, "wb"))
                         st = minbit.decompress_stream(
                             in_f,
                             out_f,
-                            threads=args.threads,
+                            threads=threads_d,
                             max_output_bytes=max_out,
                             max_memory_bytes=mem_bytes,
                             on_progress=prog if show_prog else None,
@@ -245,80 +491,83 @@ def main(argv: Optional[list[str]] = None) -> int:
                         out_f.flush()
             finally:
                 prog.finish()
-            if not args.quiet:
+            if not quiet:
                 log = sys.stderr if use_stdout else sys.stdout
                 mbps = (st.original_size / 1048576.0) / (st.elapsed_ms / 1000.0) if st.elapsed_ms > 0.0 else 0.0
+                tail = f" -> {out_path}" if auto_derived else ""
                 print(
                     f"Decompressed {st.compressed_size} -> {st.original_size} bytes in {st.elapsed_ms:.1f} ms "
                     f"({mbps:.2f} MB/s, blocks={st.num_blocks}, T={st.threads_used}, "
-                    f"XXH64=0x{st.stream_xxh64:016X} OK)",
+                    f"XXH64=0x{st.stream_xxh64:016X} OK){tail}",
                     file=log,
                 )
             return 0
 
-        if args.cmd in ("t", "test"):
-            max_out = args.max_out_mb * 1024 * 1024 if args.max_out_mb > 0 else 0
-            mem_bytes = args.mem_mb * 1024 * 1024 if args.mem_mb > 0 else 0
-            show_prog = not args.quiet and (args.progress or (not args.no_progress and _stderr_is_tty()))
+        if cmd in ("t", "test"):
+            if len(pos) > 1:
+                _print_usage()
+                return 1
+            in_path = pos[0] if len(pos) == 1 else "-"
             prog = _CliProgress("verify", show_prog)
             try:
-                if args.src == "-":
+                if in_path == "-":
                     st = minbit.decompress_stream(
                         sys.stdin.buffer,
                         _NullWriter(),  # type: ignore[arg-type]
-                        threads=args.threads,
+                        threads=threads_d,
                         max_output_bytes=max_out,
                         max_memory_bytes=mem_bytes,
                         on_progress=prog if show_prog else None,
                     )
                 else:
                     st = minbit.verify_file(
-                        args.src,
-                        threads=args.threads,
+                        in_path,
+                        threads=threads_d,
                         max_output_bytes=max_out,
                         max_memory_bytes=mem_bytes,
                         on_progress=prog if show_prog else None,
                     )
             finally:
                 prog.finish()
-            if not args.quiet:
+            if not quiet:
                 print(
-                    f"OK: {args.src} ({st.compressed_size} -> {st.original_size} bytes, "
+                    f"OK: {in_path} ({st.compressed_size} -> {st.original_size} bytes, "
                     f"{st.num_blocks} blocks, {st.elapsed_ms:.1f} ms, XXH64=0x{st.stream_xxh64:016X})"
                 )
             return 0
 
-        if args.cmd == "bench":
-            bsz = args.block_kb * 1024 if args.block_kb >= 32 else 0
-            mem_bytes = args.mem_mb * 1024 * 1024 if args.mem_mb > 0 else 0
+        if cmd == "bench":
+            if len(pos) != 1:
+                _print_usage()
+                return 1
             comp_buf = io.BytesIO()
-            with builtins.open(args.src, "rb") as fin:
+            with builtins.open(pos[0], "rb") as fin:
                 cst = minbit.compress_stream(
                     fin,
                     comp_buf,
-                    level=args.level,
-                    threads=args.threads,
+                    level=level,
+                    threads=threads_c,
                     block_size=bsz,
-                    auto_transform=not args.no_transform,
-                    allow_raw_fallback=not args.no_raw,
+                    auto_transform=auto_transform,
+                    allow_raw_fallback=allow_raw_fallback,
                     max_memory_bytes=mem_bytes,
                 )
             comp_buf.seek(0)
             dst = minbit.decompress_stream(
                 comp_buf,
                 _NullWriter(),  # type: ignore[arg-type]
-                threads=args.threads,
+                threads=threads_c,
                 max_memory_bytes=mem_bytes,
             )
             if dst.original_size != cst.original_size or dst.stream_xxh64 != cst.stream_xxh64:
                 raise minbit.MinBitCorruptError(-3, "FATAL: Round-trip XXH64 verification FAILED!")
 
-            if args.json_out:
+            if json_out:
                 print(
                     json.dumps(
                         {
-                            "file": args.src,
-                            "level": args.level,
+                            "file": pos[0],
+                            "level": level,
                             "threads": cst.threads_used,
                             "blocks": cst.num_blocks,
                             "simd": minbit.simd_backend(),
@@ -338,18 +587,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                 enc_mbps = (cst.original_size / 1048576.0) / (cst.elapsed_ms / 1000.0) if cst.elapsed_ms > 0.0 else 0.0
                 dec_mbps = (cst.original_size / 1048576.0) / (dst.elapsed_ms / 1000.0) if dst.elapsed_ms > 0.0 else 0.0
                 print(
-                    f"{args.src}: {cst.original_size} -> {cst.compressed_size} B "
+                    f"{pos[0]}: {cst.original_size} -> {cst.compressed_size} B "
                     f"({100.0 * cst.ratio:.2f}%, {cst.bits_per_byte:.4f} bpb) | "
                     f"enc {cst.elapsed_ms:.1f} ms ({enc_mbps:.2f} MB/s) | "
                     f"dec {dst.elapsed_ms:.1f} ms ({dec_mbps:.2f} MB/s) | "
                     f"B={cst.num_blocks} T={cst.threads_used} | {cst.transform} | OK"
                 )
             return 0
-    except (minbit.MinBitError, OSError) as exc:
+    except (minbit.MinBitError, OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    ap.print_help()
+    _print_usage()
     return 1
 
 

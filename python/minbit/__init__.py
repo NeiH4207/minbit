@@ -32,6 +32,7 @@ __all__ = [
     "MinBitIOError",
     "Stats",
     "HeaderInfo",
+    "ExtractStats",
     "version",
     "format_version",
     "simd_backend",
@@ -47,10 +48,12 @@ __all__ = [
     "verify_file",
     "compress_stream",
     "decompress_stream",
+    "compress_dir",
+    "extract_dir",
     "open",
 ]
 
-__version__ = "3.3.0"
+__version__ = "3.4.0"
 MINBIT_FORMAT_VERSION = 3
 MINBIT_MAX_LEVEL = 4
 MINBIT_MIN_BLOCK_SIZE = 32 * 1024
@@ -131,6 +134,16 @@ class HeaderInfo:
     level: int
     max_block_size: int
     original_size_hint: int
+
+
+@dataclass(frozen=True)
+class ExtractStats:
+    """Result summary returned by `minbit.extract_dir()`."""
+
+    files: int
+    dirs: int
+    links: int
+    stats: Optional[Stats] = None
 
 
 # ---------------------------------------------------------------------------
@@ -585,7 +598,7 @@ def _to_stats(st: _CStats) -> Stats:
 
 
 def version() -> str:
-    """Return the native libminbit version string (e.g. '3.3.0')."""
+    """Return the native libminbit version string (e.g. '3.4.0')."""
     return _get_lib().minbit_version_string().decode("ascii")
 
 
@@ -1276,3 +1289,80 @@ def open(  # noqa: A001
     if "t" in mode:
         return io.TextIOWrapper(buffered, encoding=encoding, errors=errors, newline=newline)
     return buffered
+
+
+def compress_dir(
+    src_dir: PathLike,
+    dst_path: PathLike,
+    *,
+    level: int = 2,
+    threads: int = 1,
+    block_size: int = 0,
+    auto_transform: bool = True,
+    allow_raw_fallback: bool = True,
+    max_memory_bytes: int = 0,
+    on_progress: Optional[ProgressCallback] = None,
+) -> Stats:
+    """Stream-archive a directory as deterministic POSIX USTAR/PAX TAR into a `.tar.mbit` file.
+
+    Never writes a temporary `.tar` file to disk; RAM remains strictly bounded.
+    The resulting `.tar.mbit` archive is 100% compatible with the C++ `minbit` CLI and standard `tar`.
+    """
+    from ._tar import TarDirStream
+
+    tar_in = TarDirStream(src_dir)
+    total_hint = tar_in.total_bytes
+    wrapped_prog: Optional[ProgressCallback] = None
+    if on_progress is not None:
+        wrapped_prog = lambda done, _tot: on_progress(done, total_hint)
+    try:
+        with builtins.open(dst_path, "wb") as fout:
+            return compress_stream(
+                tar_in,  # type: ignore[arg-type]
+                fout,
+                level=level,
+                threads=threads,
+                block_size=block_size,
+                auto_transform=auto_transform,
+                allow_raw_fallback=allow_raw_fallback,
+                max_memory_bytes=max_memory_bytes,
+                on_progress=wrapped_prog,
+            )
+    finally:
+        tar_in.close()
+
+
+def extract_dir(
+    src_path: Union[PathLike, BinaryIO],
+    dst_dir: PathLike = ".",
+    *,
+    force: bool = False,
+    threads: int = 0,
+    max_output_bytes: int = 0,
+    reject_trailing_bytes: bool = True,
+    max_memory_bytes: int = 0,
+    on_progress: Optional[ProgressCallback] = None,
+) -> ExtractStats:
+    """Safely stream-extract a `.tar.mbit` archive into `dst_dir` with bounded RAM.
+
+    Blocks Zip-Slip ('..'), absolute/drive paths, symlink escapes, symlink-component
+    traversal, unsafe device nodes, and existing-file overwrites unless `force=True`.
+    """
+    from ._tar import extract_tar_stream
+
+    with open(
+        src_path,
+        "rb",
+        threads=threads,
+        max_output_bytes=max_output_bytes,
+        reject_trailing_bytes=reject_trailing_bytes,
+        max_memory_bytes=max_memory_bytes,
+        on_progress=on_progress,
+    ) as stream:
+        files_n, dirs_n, links_n = extract_tar_stream(stream, dst_dir, force=force)
+        # Drain any trailing TAR EOF blocks so MinBit footer XXH64 verification completes!
+        while stream.read(65536):
+            pass
+        raw = getattr(stream, "raw", None)
+        st = getattr(raw, "stats", None)
+    return ExtractStats(files=files_n, dirs=dirs_n, links=links_n, stats=st)

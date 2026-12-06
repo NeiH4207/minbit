@@ -29,6 +29,13 @@ class Minbit < Formula
     system bin/"minbit", "d", "-q", testpath/"sample.mbit", testpath/"restored.txt"
     assert_equal sample.read, (testpath/"restored.txt").read
 
+    (testpath/"proj/sub").mkpath
+    (testpath/"proj/sub/a.txt").write("Homebrew dir tar.mbit test!\n" * 50)
+    system bin/"minbit", "-0", "-q", testpath/"proj"
+    assert_predicate testpath/"proj.tar.mbit", :exist?
+    system bin/"minbit", "-q", testpath/"proj.tar.mbit", "-C", testpath/"unpacked"
+    assert_equal (testpath/"proj/sub/a.txt").read, (testpath/"unpacked/proj/sub/a.txt").read
+
     (testpath/"capi_test.c").write <<~EOS
       #include <assert.h>
       #include <string.h>

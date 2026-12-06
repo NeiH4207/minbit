@@ -118,6 +118,31 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         for name, data, lvl, thr in cases:
             run_roundtrip(name, data, lvl, thr, tmpdir)
+
+        # Verify v3.4.0 shorthand single-file (.mbit) and streaming directory (.tar.mbit) CLI
+        note = os.path.join(tmpdir, "quick.txt")
+        with open(note, "wb") as f:
+            f.write(b"Shorthand single-file round-trip!\n" * 100)
+        subprocess.run([MINBIT, "-0", "-q", note], check=True)
+        assert os.path.isfile(note + ".mbit")
+        assert subprocess.run([MINBIT, "-0", "-q", note], stderr=subprocess.DEVNULL).returncode != 0
+        os.remove(note)
+        subprocess.run([MINBIT, "-q", note + ".mbit"], check=True)
+        assert os.path.isfile(note)
+
+        ds = os.path.join(tmpdir, "sample_dir")
+        os.makedirs(os.path.join(ds, "sub"), exist_ok=True)
+        with open(os.path.join(ds, "a.txt"), "wb") as f:
+            f.write(b"Directory TAR streaming A!\n" * 100)
+        with open(os.path.join(ds, "sub", "b.json"), "wb") as f:
+            f.write(b'{"minbit": "3.4.0"}\n' * 100)
+        subprocess.run([MINBIT, "-0", "-T2", "-q", ds], check=True)
+        assert os.path.isfile(ds + ".tar.mbit")
+        out_dir = os.path.join(tmpdir, "extracted")
+        subprocess.run([MINBIT, "-q", ds + ".tar.mbit", "-C", out_dir], check=True)
+        with open(os.path.join(out_dir, "sample_dir", "sub", "b.json"), "rb") as f:
+            assert f.read() == b'{"minbit": "3.4.0"}\n' * 100
+        print("  [OK] shorthand .mbit & .tar.mbit directory streaming CLI (verified)")
     test_pipe_streaming()
     print("ALL CLI STREAMING & SECURITY FUZZ TESTS PASSED!")
 

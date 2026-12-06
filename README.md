@@ -113,7 +113,7 @@ bash tests/test_cross_simd.sh   # Verify ARM64-NEON, x86-64 AVX2/SSSE3/SSE2, Sca
 ### C11 Library API (`include/minbit.h`)
 Link via CMake `find_package(minbit CONFIG REQUIRED)` (`minbit::minbit` / `minbit::shared` / `minbit::static`), `pkg-config --cflags --libs minbit`, or directly against `libminbit.a` / `libminbit.{dylib,so,dll}`:
 ```cmake
-find_package(minbit 3.3 CONFIG REQUIRED)
+find_package(minbit 3.4 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE minbit::minbit)
 ```
 ```c
@@ -160,22 +160,30 @@ stats = minbit.compress_file(
 )
 minbit.verify_file("scan.dcm.mbit")
 minbit.decompress_file("scan.dcm.mbit", "scan_restored.dcm")
+
+# Streaming directory archiving -> .tar.mbit (zero temp .tar, Zip-Slip hardened)
+minbit.compress_dir("my_dataset/", "my_dataset.tar.mbit", level=0, threads=0)
+minbit.extract_dir("my_dataset.tar.mbit", "restored_dir/")
 ```
-The bundled `minbit` CLI installed by `pip install minbit` maintains **100% flag & default-output parity** with the native C++ CLI (`-T 1` default on `c`, `--mem-mb`, `--progress`/`--no-progress`, `bench --json`, and `-` pipes).
+The bundled `minbit` CLI installed by `pip install minbit` maintains **100% flag & default-output parity** with the native C++ CLI (shorthand `minbit <file|dir>`, `.tar.mbit`, `-T 1` default on `c`, `--mem-mb`, `--progress`/`--no-progress`, `bench --json`, and `-` pipes).
 
 ### CLI Examples
 ```bash
-# Fast multi-core compression (auto RAM-safe threads + live TTY progress/ETA)
-minbit c -0 -T0 input.dat output.mbit
+# Everyday shorthand (keeps original, refuses overwrite unless -f/--force)
+minbit report.pdf                           # -> creates report.pdf.mbit
+minbit report.pdf.mbit                      # -> restores report.pdf
+minbit -0 -T0 my_folder/                    # -> streams POSIX TAR -> my_folder.tar.mbit
+minbit my_folder.tar.mbit -C restored/      # -> safely extracts into restored/
 
 # High-ratio multi-core compression with explicit RAM cap (e.g. 2 GiB budget)
 minbit c -3 -T0 --mem-mb 2048 input.dat output.mbit
 
-# Ultra 64 MiB Archival (-4 for enwik8/enwik9; auto-caps threads to 60% physical RAM)
+# Ultra 64 MiB Archival (-4 for enwik8/enwik9; auto-caps threads to 60% container/host RAM)
 minbit c -4 -T0 enwik8 enwik8.mbit
 
-# Unix/Windows streaming pipe (bounded RAM for arbitrarily large archives)
+# Unix/Windows streaming pipe (100% compatible with standard tar)
 tar cf - my_folder/ | minbit c -0 -T0 - my_folder.tar.mbit
+minbit d my_folder.tar.mbit - | tar xf -
 
 # Decompress with anti-zip-bomb cap (automatically parallelizes across blocks)
 minbit d --max-out-mb 1024 output.mbit restored.dat
