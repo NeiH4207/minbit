@@ -1,0 +1,12 @@
+include LICENSE
+include README.md
+include FORMAT.md
+include CHANGELOG.md
+include CMakeLists.txt
+include pyproject.toml
+include setup.py
+recursive-include include *.h
+recursive-include src *.hpp *.cpp
+recursive-include python/minbit *.py py.typed
+recursive-include python/tests *.py
+global-exclude *.pyc *.pyo __pycache__ .DS_Store *.dylib *.so *.dll

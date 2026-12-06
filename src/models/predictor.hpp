@@ -27,15 +27,20 @@ struct PredictorConfig {
     uint32_t cmap_bits = 19;        // 2^19 * 64B = 32 MB ContextMap
     uint32_t match_buf_bits = 23;   // 8 MB match sliding window
     uint32_t match_hash_bits = 18;  // 256K buckets x 4 slots
+    uint32_t icm_h3_bits = 18;      // 256 KB Order-3 ICM history
+    uint32_t icm_h4_bits = 19;      // 512 KB Order-4 ICM history
 
     static PredictorConfig from_level(int level) noexcept {
         if (level <= 1) {
-            return {17, 21, 16};  // ~18 MB RAM (fast)
+            return {17, 21, 16, 18, 19};  // ~18 MB RAM/thread (fast)
         }
         if (level == 2) {
-            return {19, 23, 18};  // ~58 MB RAM (default)
+            return {19, 23, 18, 18, 19};  // ~58 MB RAM/thread (default)
         }
-        return {21, 25, 20};      // ~210 MB RAM (maximum compression)
+        if (level == 3) {
+            return {21, 25, 20, 18, 19};  // ~210 MB RAM/thread (high)
+        }
+        return {23, 26, 21, 21, 23};      // ~710 MB RAM/thread (ultra 64 MiB archival)
     }
 };
 
@@ -81,7 +86,7 @@ public:
           cmap_(cfg.cmap_bits, CMAP_CONTEXTS),
           match_(cfg.match_buf_bits, cfg.match_hash_bits),
           direct_(),
-          indirect_(),
+          indirect_(cfg.icm_h3_bits, cfg.icm_h4_bits),
           word_(),
           record_(),
           linear_(),

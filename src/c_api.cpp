@@ -58,7 +58,7 @@ minbit::CompressOptions to_cpp_compress_opt(const minbit_compress_options_t* opt
     minbit::CompressOptions out;
     out.known_input_size = known_size;
     if (!opt) return out;
-    out.level = std::clamp(opt->level, 0, 3);
+    out.level = std::clamp(opt->level, 0, minbit::MinBitCodec::MAX_LEVEL);
     out.threads = opt->threads;
     out.block_size = opt->block_size;
     out.auto_transform = (opt->auto_transform != 0);
@@ -284,7 +284,7 @@ uint8_t* alloc_copy(const std::vector<uint8_t>& v) noexcept {
 extern "C" {
 
 MINBIT_API const char* minbit_version_string(void) {
-    return "3.0.0";
+    return "3.1.0";
 }
 
 MINBIT_API uint32_t minbit_format_version(void) {
@@ -366,7 +366,7 @@ MINBIT_API minbit_status_t minbit_inspect_header(const void* data,
         }
         const int level = static_cast<int>(flags & 0x07u);
         const uint32_t max_blk = minbit::read_le32(p + 6);
-        if (level > 3 || max_blk == 0u || max_blk > minbit::MinBitCodec::HARD_MAX_BLOCK_SIZE) {
+        if (level > minbit::MinBitCodec::MAX_LEVEL || max_blk == 0u || max_blk > minbit::MinBitCodec::HARD_MAX_BLOCK_SIZE) {
             set_error("minbit_inspect_header: invalid v3 level or max_block_size");
             return MINBIT_ERR_CORRUPT_DATA;
         }

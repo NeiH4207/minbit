@@ -32,7 +32,7 @@
 namespace minbit {
 
 struct CompressOptions {
-    int level = 2;                    // 0 (fast-CM), 1 (balanced), 2 (default high), 3 (maximum)
+    int level = 2;                    // 0 (fast-CM), 1 (balanced), 2 (default), 3 (max), 4 (ultra 64 MiB)
     int threads = 1;                  // 1 = single continuous stream; 0 = auto CPU cores; >1 = parallel blocks
     size_t block_size = 0;            // 0 = auto (16 MiB for T=1; balanced chunk for T>1; 1-2 MiB for pipes)
     size_t min_block_bytes = 131072;  // Floor for auto block sizing when splitting across threads (128 KiB)
@@ -100,6 +100,7 @@ public:
     static constexpr size_t FOOTER_SIZE_V3 = 21;
     static constexpr uint8_t BLOCK_END_MARKER = 0x08u;
 
+    static constexpr int MAX_LEVEL = 4;
     static constexpr uint32_t HARD_MAX_BLOCK_SIZE = 64u * 1024u * 1024u;  // 64 MiB anti-OOM ceiling
     static constexpr uint32_t MIN_CONFIG_BLOCK_SIZE = 32u * 1024u;        // 32 KiB floor
 
@@ -117,10 +118,28 @@ public:
                 std::clamp<size_t>(opt.block_size, MIN_CONFIG_BLOCK_SIZE, HARD_MAX_BLOCK_SIZE));
         }
 
-        // Default single-thread continuous stream block ceiling (keeps files <= 16/32 MiB as 1 block!)
-        const uint32_t single_cap = (opt.level >= 3) ? (32u * 1024u * 1024u) : (16u * 1024u * 1024u);
+        // Default single-thread continuous stream block ceiling:
+        //   L0..L2: 16 MiB | L3: 32 MiB | L4 Ultra: 64 MiB (full enwik8/enwik9 archival window)
+        const uint32_t single_cap =
+            (opt.level >= 4) ? HARD_MAX_BLOCK_SIZE
+                             : ((opt.level >= 3) ? (32u * 1024u * 1024u) : (16u * 1024u * 1024u));
         if (threads <= 1u) {
             return single_cap;
+        }
+
+        // For Level 4 Ultra, preserve huge 48-64 MiB context windows even under -T0 so
+        // files <= 64 MiB stay single-block, 100 MB enwik8 splits into 2 balanced ~50 MB blocks,
+        // and 1 GB enwik9 streams as parallel 64 MiB blocks with bounded active-worker RAM.
+        if (opt.level >= 4) {
+            if (opt.known_input_size > 0 && opt.known_input_size <= HARD_MAX_BLOCK_SIZE) {
+                return HARD_MAX_BLOCK_SIZE;
+            }
+            if (opt.known_input_size > 0) {
+                const uint64_t target = (opt.known_input_size + threads - 1u) / threads;
+                return static_cast<uint32_t>(
+                    std::clamp<uint64_t>(target, 48u * 1024u * 1024u, HARD_MAX_BLOCK_SIZE));
+            }
+            return HARD_MAX_BLOCK_SIZE;
         }
 
         const uint32_t mt_cap = (opt.level == 0) ? (2u * 1024u * 1024u) : (4u * 1024u * 1024u);
@@ -150,7 +169,7 @@ public:
                                 CompressOptions opt = {},
                                 CompressStats* stats = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
-        const int level = std::clamp(opt.level, 0, 3);
+        const int level = std::clamp(opt.level, 0, MAX_LEVEL);
         const uint32_t threads = resolve_threads(opt.threads);
         const uint32_t block_size = choose_block_size(opt, threads);
 
@@ -481,7 +500,7 @@ public:
             throw std::runtime_error("minbit: unsupported reserved flags in v3 header");
         }
         const int level = static_cast<int>(flags & 0x07u);
-        if (level < 0 || level > 3) {
+        if (level < 0 || level > MAX_LEVEL) {
             throw std::runtime_error("minbit: invalid compression level in v3 header");
         }
 

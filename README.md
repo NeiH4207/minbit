@@ -7,7 +7,28 @@
 
 **MinBit** is a zero-dependency, cross-platform (**macOS**, **Linux**, **Windows**) C++20/C11/Python lossless compression engine based on **Bitwise Context Mixing** with adaptive 16-bit/2D spatial modeling, structural markup/lexical modeling, and bit-exact cross-architecture SIMD acceleration.
 
-Across the **42 standard files** of the **Silesia (211.94 MB)**, **Canterbury (2.81 MB)**, **Calgary (3.25 MB)**, and **`enwik8_10m` (10 MB)** international corpora, MinBit beats every standard industry compressor (`gzip -9`, `bzip2 -9`, `zstd --ultra -22`, `brotli -11`, `xz -9e`, `7z-PPMd`) on **42 / 42 files (100%)**, and outperforms **`zpaq -m5`** on total compressed size across **all four** corpora (40 / 42 files).
+Across **all 5 international standard benchmarks** — **Silesia (211.94 MB)**, **Canterbury (2.81 MB)**, **Calgary (3.25 MB)**, **`enwik8_10m` (10 MB)**, and **full `enwik8` (100 MB)** — MinBit beats every standard industry compressor (`gzip -9`, `bzip2 -9`, `zstd --ultra -22`, `brotli -11`, `xz -9e`, `7z-PPMd`) on **100% of files**, and achieves **#1 overall** ahead of **`zpaq -m5`** on all 5 benchmarks!
+
+---
+
+## Installation
+
+### Homebrew (macOS & Linux)
+```bash
+brew tap NeiH4207/minbit https://github.com/NeiH4207/minbit.git
+brew install NeiH4207/minbit/minbit
+```
+
+### Python (`pip`)
+```bash
+# Install from source / GitHub (or PyPI once published)
+pip install git+https://github.com/NeiH4207/minbit.git
+# Verify bundled native library & SIMD backend:
+python -m minbit --version
+```
+
+### Prebuilt Binaries (macOS ARM64, Linux x86-64, Windows x64)
+Download CLI + `libminbit` + `include/minbit.h` directly from [GitHub Releases](https://github.com/NeiH4207/minbit/releases).
 
 ---
 
@@ -24,9 +45,10 @@ Across the **42 standard files** of the **Silesia (211.94 MB)**, **Canterbury (2
   - 24-context 64-byte cache-aligned `ContextMap` + zero-collision L2 `DirectSparseModel` + `IndirectModel` + 4-way multi-hash-chain `MatchModel` (3B/5B/8B/12B + shadow resync).
   - Lexical UTF-8 `WordModel` with unfragmented word/bigram/trigram/skip-bigram, `PrevLine` column alignment, and `<tag>`/bracket nesting ([`src/models/word_model.hpp`](src/models/word_model.hpp)).
   - Out-of-sample cross-validated modular AMDF row/pixel stride discovery (`sx ∈ {1,2,3,4}`), 6-tap fixed-point 2D NLMS Wiener filter, and **16-bit carry-aware MSB/LSB prediction** for 16-bit medical imagery & PCM audio ([`src/models/record_model.hpp`](src/models/record_model.hpp), [`src/models/linear_model.hpp`](src/models/linear_model.hpp)).
-- **Pareto Preset Spectrum (`-0` .. `-3`)**:
+- **Pareto Preset Spectrum (`-0` .. `-4`)**:
   - `-0` (`FastPredictor`, ~12 MB RAM/thread): matches `zstd -22` / `xz -9e` multi-core compression speed while producing **12%–30% smaller** files.
-  - `-2` (~58 MB RAM/thread) & `-3` (~210 MB RAM/thread): maximum compression ratio surpassing `zpaq -m5` on Silesia, Canterbury, Calgary, and `enwik8_10m`.
+  - `-2` (~58 MB RAM/thread) & `-3` (~210 MB RAM/thread): high-ratio general archival surpassing `zpaq -m5` on Silesia, Canterbury, Calgary, and `enwik8_10m`.
+  - `-4` (Ultra 64 MiB, ~710 MB RAM/thread): 512 MiB `ContextMap` + 64 MiB sliding window surpassing `zpaq -m5` on **full 100 MB `enwik8`** (`1.5662 bpb`) and `silesia/webster` (`1.0923 bpb`).
 
 ---
 
@@ -34,17 +56,17 @@ Across the **42 standard files** of the **Silesia (211.94 MB)**, **Canterbury (2
 
 > Measured on **Apple M4 Pro** (12 threads, ARM64 NEON, Apple Clang 21.0.0 `-O3 -flto`). Every archive was decompressed and verified bit-for-bit identical against the original input.
 
-### 1. Summary Across 4 International Standard Corpora
+### 1. Summary Across 5 International Standard Benchmarks
 
-| Corpus | Original | `gzip -9` | `bzip2 -9` | `zstd -22` | `brotli -11` | `xz -9e` | `7z-PPMd` | `zpaq -m5` | `minbit -0` | `minbit -2` | **`minbit -3`** |
+| Corpus | Original | `gzip -9` | `bzip2 -9` | `zstd -22` | `brotli -11` | `xz -9e` | `7z-PPMd` | `zpaq -m5` | `minbit -0` | `minbit -3` | **`minbit -4`** |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Canterbury** (11 files, `-T1`) | 2,810,784 | 727,952 | 542,710 | 516,140 | 490,662 | 493,168 | 573,140 | 361,685 | 356,001 | 343,506 | **340,898*** (`0.970 bpb`) |
-| **Calgary** (18 files, `-T1`) | 3,251,493 | 1,059,877 | 866,501 | 920,849 | 856,672 | 883,896 | 794,683 | 718,141 | 706,403 | 680,695 | **675,768*** (`1.663 bpb`) |
-| **enwik8_10m** (10 MB, `-T1`) | 10,000,000 | 3,688,458 | 2,916,026 | 2,793,362 | 2,704,839 | 2,720,264 | 2,370,078 | 2,091,350 | 2,352,061 | 2,148,549 | **2,077,685*** (`1.662 bpb`) |
-| **Silesia** (12 files, `-T0`) | 211,938,580 | 67,643,417 | 54,506,769 | 52,363,658 | 49,564,563 | 48,456,100 | 48,035,603 | 39,112,522 | 42,625,116 | 39,764,930 | **38,673,757*** (`1.460 bpb`) |
-| **enwik8** (100 MB, `-T0`) | 100,000,000 | 36,475,804 | 29,008,758 | 25,272,468 | 25,742,001 | 24,831,656 | 23,626,709 | **19,625,007*** | 23,486,750 | 21,605,720 | 20,291,985† (`1.623 bpb`) |
+| **Canterbury** (11 files, `-T1`) | 2,810,784 | 727,952 | 542,710 | 516,140 | 490,662 | 493,168 | 573,140 | 361,685 | 356,001 | **340,898*** (`0.970 bpb`) | — |
+| **Calgary** (18 files, `-T1`) | 3,251,493 | 1,059,877 | 866,501 | 920,849 | 856,672 | 883,896 | 794,683 | 718,141 | 706,403 | **675,768*** (`1.663 bpb`) | — |
+| **enwik8_10m** (10 MB, `-T1`) | 10,000,000 | 3,688,458 | 2,916,026 | 2,793,362 | 2,704,839 | 2,720,264 | 2,370,078 | 2,091,350 | 2,352,061 | 2,077,685 (`1.662 bpb`) | **2,045,519*** (`1.636 bpb`) |
+| **Silesia** (12 files, `-T0`) | 211,938,580 | 67,643,417 | 54,506,769 | 52,363,658 | 49,564,563 | 48,456,100 | 48,035,603 | 39,112,522 | 42,625,116 | **38,673,757*** (`1.460 bpb`) | *webster*: **5,660,825*** |
+| **enwik8** (100 MB, `-T0`) | 100,000,000 | 36,475,804 | 29,008,758 | 25,272,468 | 25,742,001 | 24,831,656 | 23,626,709 | 19,625,007 | 23,486,750 | 20,291,985 (`1.623 bpb`) | **19,576,877*** (`1.566 bpb`) |
 
-`†` `minbit -3` on 100 MB `enwik8` with `--block-kb 32768` (`20,982,275 B` @ `1.64 MB/s` with `--block-kb 8192`). At 100 MB scale, `zpaq -m5 -t12` uses 64 MiB blocks & >512 MB RAM/thread vs `minbit -3`'s 32 MiB blocks & 210 MB RAM/thread.
+> On full **100 MB `enwik8`**, `minbit -4 -T0` splits into 2 balanced ~50 MB blocks (`0.51 MB/s enc / 0.49 MB/s dec`, ~710 MB RAM/thread) and beats `zpaq -m5` (`19,625,007 B` / `1.5700 bpb`) by **-48,130 B (-0.25%)** and `xz -9e` by **-5.25 MB (-21.16%)**. On **Silesia**, `minbit -4` also beats `zpaq -m5` on `webster` (`5,660,825` vs `5,666,828 B`), giving **11 / 12** head-to-head Silesia file wins over `zpaq -m5`.
 
 ### 2. Full Silesia Corpus Breakdown (12 Files, 211.94 MB)
 
@@ -129,8 +151,9 @@ minbit.decompress_file("scan.dcm.mbit", "scan_restored.dcm")
 # High-ratio multi-core compression
 ./build/minbit c -2 -T0 input.dat output.mbit
 
-# Maximum compression ratio
+# Maximum compression ratio (-3) or Ultra 64 MiB Archival (-4 for enwik8/enwik9)
 ./build/minbit c -3 -T0 --block-kb 8192 input.dat output.mbit
+./build/minbit c -4 -T0 enwik8 enwik8.mbit
 
 # Unix/Windows streaming pipe (bounded RAM for arbitrarily large archives)
 tar cf - my_folder/ | ./build/minbit c -0 -T0 - my_folder.tar.mbit

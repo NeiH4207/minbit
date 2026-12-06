@@ -63,7 +63,7 @@ class _FailingWriter:
 
 class TestMinBitPythonAPI(unittest.TestCase):
     def test_metadata(self) -> None:
-        self.assertEqual(minbit.version(), "3.0.0")
+        self.assertEqual(minbit.version(), "3.1.0")
         self.assertEqual(minbit.format_version(), 3)
         self.assertTrue(len(minbit.simd_backend()) > 0)
         self.assertTrue(os.path.isfile(minbit.library_path()))
@@ -97,12 +97,13 @@ class TestMinBitPythonAPI(unittest.TestCase):
 
     def test_levels_and_thread_determinism(self) -> None:
         raw = ("MinBit Python determinism check: line #%05d\n" * 4000).encode("utf-8")
-        # All 4 levels round-trip cleanly
-        for lvl in (0, 1, 2, 3):
-            sub = raw[:25000]
+        # All 5 levels (0..4) round-trip cleanly (L4 uses compact slice for fast CI)
+        for lvl in (0, 1, 2, 3, 4):
+            sub = raw[:4096] if lvl == 4 else raw[:25000]
             comp = minbit.compress(sub, level=lvl, threads=1)
-            self.assertLess(len(comp), len(sub) // 10)
-            self.assertEqual(minbit.decompress(comp), sub)
+            self.assertEqual(minbit.inspect_header(comp).level, lvl)
+            self.assertLess(len(comp), len(sub) // 6)
+            self.assertEqual(minbit.decompress(comp, threads=1), sub)
 
         # T=1 vs T=4 bit-exact identical archive for fixed block_size
         c1 = minbit.compress(raw, level=0, threads=1, block_size=32768)

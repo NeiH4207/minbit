@@ -18,6 +18,7 @@ from typing import BinaryIO, Optional, Union
 __all__ = [
     "__version__",
     "MINBIT_FORMAT_VERSION",
+    "MINBIT_MAX_LEVEL",
     "MINBIT_MIN_BLOCK_SIZE",
     "MINBIT_MAX_BLOCK_SIZE",
     "MinBitError",
@@ -42,8 +43,9 @@ __all__ = [
     "decompress_stream",
 ]
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 MINBIT_FORMAT_VERSION = 3
+MINBIT_MAX_LEVEL = 4
 MINBIT_MIN_BLOCK_SIZE = 32 * 1024
 MINBIT_MAX_BLOCK_SIZE = 64 * 1024 * 1024
 
@@ -369,8 +371,8 @@ def _make_compress_opt(
     auto_transform: bool,
     allow_raw_fallback: bool,
 ) -> _CCompressOptions:
-    if not (0 <= level <= 3):
-        raise MinBitInvalidArgError(_MINBIT_ERR_INVALID_ARG, f"level must be 0..3, got {level}")
+    if not (0 <= level <= MINBIT_MAX_LEVEL):
+        raise MinBitInvalidArgError(_MINBIT_ERR_INVALID_ARG, f"level must be 0..{MINBIT_MAX_LEVEL}, got {level}")
     if threads < 0:
         raise MinBitInvalidArgError(_MINBIT_ERR_INVALID_ARG, f"threads must be >= 0, got {threads}")
     if block_size < 0 or block_size > MINBIT_MAX_BLOCK_SIZE:

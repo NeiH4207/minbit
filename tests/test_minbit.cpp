@@ -244,7 +244,7 @@ void test_streaming_and_determinism() {
     verify(std::vector<uint8_t>(32768, 0), 0, 1, 32768);  // Exact 1-block boundary
     verify(std::vector<uint8_t>(65536, 0xAA), 0, 4, 32768);  // Exact 2-block boundary
 
-    // Repeating text across all 4 levels (0..3)
+    // Repeating text across all 5 levels (0..4; L4 verified on a compact slice to keep CI RAM <= 750 MB)
     std::string text;
     for (int i = 0; i < 400; ++i) {
         text += "MinBit v3 streaming compression: Thuat toan nen toi uu! #" +
@@ -254,6 +254,11 @@ void test_streaming_and_determinism() {
     for (int lvl = 0; lvl <= 3; ++lvl) {
         auto comp = verify(tv, lvl, 1);
         assert(comp.size() < tv.size() / 8);
+    }
+    {
+        std::vector<uint8_t> tv4(tv.begin(), tv.begin() + 4096);
+        auto comp4 = verify(tv4, 4, 1);
+        assert(comp4.size() < tv4.size() / 5);
     }
 
     // Multi-block streaming determinism: -T 1 and -T 4 with identical block_size MUST produce IDENTICAL bytes!

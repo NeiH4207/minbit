@@ -24,10 +24,11 @@ extern "C" {
  */
 
 #define MINBIT_VERSION_MAJOR 3
-#define MINBIT_VERSION_MINOR 0
+#define MINBIT_VERSION_MINOR 1
 #define MINBIT_VERSION_PATCH 0
 
 #define MINBIT_FORMAT_VERSION 3u
+#define MINBIT_MAX_LEVEL 4
 #define MINBIT_MIN_BLOCK_SIZE (32u * 1024u)
 #define MINBIT_MAX_BLOCK_SIZE (64u * 1024u * 1024u)
 
@@ -63,7 +64,7 @@ typedef enum minbit_transform {
 } minbit_transform_t;
 
 typedef struct minbit_compress_options {
-    int      level;              /* 0 (fast-CM), 1 (balanced), 2 (default), 3 (max) */
+    int      level;              /* 0 (fast-CM), 1 (balanced), 2 (default), 3 (max), 4 (ultra 64 MiB) */
     int      threads;            /* 1 = single stream; 0 = auto CPU cores; >1 = worker count */
     uint32_t block_size;         /* 0 = auto; else clamped to [32 KiB .. 64 MiB] */
     int      auto_transform;     /* non-zero = auto per-block BCJ ARM64/x86 filter (default 1) */

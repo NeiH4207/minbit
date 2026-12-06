@@ -56,7 +56,7 @@ static int64_t test_write_cb(void* ctx, const void* buf, size_t num_bytes) {
 }
 
 static void test_metadata_and_options(void) {
-    assert(strcmp(minbit_version_string(), "3.0.0") == 0);
+    assert(strcmp(minbit_version_string(), "3.1.0") == 0);
     assert(minbit_format_version() == 3u);
     assert(minbit_simd_backend() != NULL && strlen(minbit_simd_backend()) > 0);
     assert(strcmp(minbit_status_string(MINBIT_OK), "OK") == 0);

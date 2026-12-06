@@ -30,15 +30,16 @@ const char* transform_name(minbit::TransformId tid) {
 
 void print_usage() {
     std::cerr
-        << "MinBit v3 — Cross-Platform Streaming Minimum-Bit Lossless Compressor ["
+        << "MinBit v3.1.0 — Cross-Platform Streaming Minimum-Bit Lossless Compressor ["
         << minbit::active_simd_name() << ", " << minbit::MinBitCodec::resolve_threads(0)
         << " HW threads]\n"
         << "Usage:\n"
-        << "  minbit c [-0|-1|-2|-3] [-T <N>] [--block-kb <N>] [-q] [input|-] [output|-]\n"
+        << "  minbit c [-0|-1|-2|-3|-4] [-T <N>] [--block-kb <N>] [-q] [input|-] [output|-]\n"
         << "  minbit d [-T <N>] [--max-out-mb <N>] [-q] [input|-] [output|-]\n"
         << "  minbit t [-T <N>] [--max-out-mb <N>] <input.mbit|->\n"
-        << "  minbit bench [-0|-1|-2|-3] [-T <N>] [--block-kb <N>] [--json] <input>\n"
-        << "  minbit analyze [-1|-2|-3] [--no-transform] <input>\n"
+        << "  minbit bench [-0|-1|-2|-3|-4] [-T <N>] [--block-kb <N>] [--json] <input>\n"
+        << "  minbit analyze [-1|-2|-3|-4] [--no-transform] <input>\n"
+        << "  minbit --version\n"
         << "\n"
         << "Streaming pipes:\n"
         << "  tar cf - dir | minbit c -0 -T0 > dir.tar.mbit\n"
@@ -48,7 +49,8 @@ void print_usage() {
         << "  -0   Fast-CM (~12 MB RAM/thread, ~3x faster single-core)\n"
         << "  -1   Balanced (~18 MB RAM/thread)\n"
         << "  -2   Default High (~58 MB RAM/thread)\n"
-        << "  -3   Maximum Minimum-Bit (~210 MB RAM/thread)\n"
+        << "  -3   Maximum Minimum-Bit (~210 MB RAM/thread, 32 MiB block)\n"
+        << "  -4   Ultra 64 MiB Archival (~710 MB RAM/thread, 64 MiB block for enwik8/enwik9)\n"
         << "Options:\n"
         << "  -T 1             Single continuous stream (absolute best ratio, default)\n"
         << "  -T 0 / -T <N>    Parallel streaming across all / N CPU cores\n"
@@ -68,6 +70,15 @@ int main(int argc, char** argv) {
     }
 
     std::string cmd = argv[1];
+    if (cmd == "-V" || cmd == "--version" || cmd == "version") {
+        std::cout << "minbit 3.1.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
+                  << ", simd=" << minbit::active_simd_name() << ")\n";
+        return 0;
+    }
+    if (cmd == "-h" || cmd == "--help") {
+        print_usage();
+        return 0;
+    }
     minbit::CompressOptions opt;
     minbit::DecompressOptions dopt;
     bool json_out = false;
@@ -80,6 +91,7 @@ int main(int argc, char** argv) {
         else if (a == "-1") opt.level = 1;
         else if (a == "-2") opt.level = 2;
         else if (a == "-3") opt.level = 3;
+        else if (a == "-4") opt.level = 4;
         else if (a == "-T" && i + 1 < argc) {
             int t = std::atoi(argv[++i]);
             opt.threads = t;

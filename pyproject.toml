@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "minbit"
+version = "3.1.0"
+description = "Cross-platform minimum-bit lossless compression library (Bitwise Context Mixing, format v3)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {file = "LICENSE"}
+authors = [{name = "NeiH4207"}]
+keywords = ["compression", "lossless", "context-mixing", "paq", "archiving", "simd"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: C",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Archiving :: Compression",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/NeiH4207/minbit"
+Repository = "https://github.com/NeiH4207/minbit"
+Issues = "https://github.com/NeiH4207/minbit/issues"
+Changelog = "https://github.com/NeiH4207/minbit/blob/main/CHANGELOG.md"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["minbit*"]
+
+[tool.setuptools.package-data]
+minbit = ["py.typed", "_lib/*.dylib", "_lib/*.so", "_lib/*.so.*", "_lib/*.dll"]

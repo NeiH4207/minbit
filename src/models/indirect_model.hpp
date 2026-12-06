@@ -19,13 +19,15 @@ public:
     static constexpr size_t NUM_FEATURES = 6;
     static constexpr uint32_t SMAP_LIMIT = 511u;
 
-    IndirectModel()
+    explicit IndirectModel(uint32_t h3_bits = 18u, uint32_t h4_bits = 19u)
         : pt_(ProbTables::instance()),
           bh_(BitHistoryTable::instance()),
+          h3_mask_((uint32_t{1} << h3_bits) - 1u),
+          h4_mask_((uint32_t{1} << h4_bits) - 1u),
           hist1_(256, 0),
           hist2_(65536, 0),
-          hist3_(262144, 0),
-          hist4_(524288, 0),
+          hist3_(size_t{1} << h3_bits, 0),
+          hist4_(size_t{1} << h4_bits, 0),
           hist5_(65536, 0),
           states_flat_(NUM_FEATURES * 65536u, 0),
           smap_flat_(NUM_FEATURES * 256u) {
@@ -44,12 +46,12 @@ public:
         k3_ = static_cast<uint32_t>(
             mix64((static_cast<uint64_t>(b1) << 16) |
                   (static_cast<uint64_t>(b2) << 8) | b3) &
-            262143u);
+            h3_mask_);
         k4_ = static_cast<uint32_t>(
             mix64((static_cast<uint64_t>(b1) << 24) |
                   (static_cast<uint64_t>(b2) << 16) |
                   (static_cast<uint64_t>(b3) << 8) | b4) &
-            524287u);
+            h4_mask_);
         k5_ = (static_cast<uint32_t>(b2) << 8) | b4;
 
         h_[0] = hist1_[k1_];
@@ -102,6 +104,8 @@ public:
 private:
     const ProbTables& pt_;
     const BitHistoryTable& bh_;
+    uint32_t h3_mask_;
+    uint32_t h4_mask_;
 
     std::vector<uint8_t> hist1_;
     std::vector<uint8_t> hist2_;

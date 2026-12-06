@@ -1,0 +1,52 @@
+class Minbit < Formula
+  desc "Cross-platform minimum-bit lossless compressor (Bitwise Context Mixing)"
+  homepage "https://github.com/NeiH4207/minbit"
+  url "https://github.com/NeiH4207/minbit/archive/refs/tags/v3.0.0.tar.gz"
+  sha256 "58f5e39bd753774acafe5dfc4b83998e57f0909e92ecdbcf3e0023ca5f56e3ba"
+  license "MIT"
+  head "https://github.com/NeiH4207/minbit.git", branch: "main"
+
+  depends_on "cmake" => :build
+
+  def install
+    args = %w[
+      -DMINBIT_NATIVE_OPT=OFF
+      -DMINBIT_BUILD_TESTS=OFF
+    ]
+    system "cmake", "-S", ".", "-B", "build", *args, *std_cmake_args
+    system "cmake", "--build", "build"
+    system "cmake", "--install", "build"
+  end
+
+  test do
+    assert_match "minbit", shell_output("#{bin}/minbit --version")
+
+    sample = testpath/"sample.txt"
+    sample.write("MinBit Homebrew verification payload! " * 250)
+
+    system bin/"minbit", "c", "-0", "-T2", "-q", sample, testpath/"sample.mbit"
+    system bin/"minbit", "t", "-q", testpath/"sample.mbit"
+    system bin/"minbit", "d", "-q", testpath/"sample.mbit", testpath/"restored.txt"
+    assert_equal sample.read, (testpath/"restored.txt").read
+
+    (testpath/"capi_test.c").write <<~EOS
+      #include <assert.h>
+      #include <string.h>
+      #include "minbit.h"
+      int main(void) {
+        const char *msg = "Hello Homebrew libminbit!";
+        uint8_t *comp = NULL, *dec = NULL;
+        size_t csz = 0, dsz = 0;
+        assert(minbit_compress_alloc(msg, strlen(msg), &comp, &csz, NULL) == MINBIT_OK);
+        assert(minbit_decompress_alloc(comp, csz, &dec, &dsz, NULL) == MINBIT_OK);
+        assert(dsz == strlen(msg) && memcmp(dec, msg, dsz) == 0);
+        minbit_free(comp);
+        minbit_free(dec);
+        return 0;
+      }
+    EOS
+    system ENV.cc, "-std=c11", testpath/"capi_test.c",
+           "-I#{include}", "-L#{lib}", "-lminbit", "-o", testpath/"capi_test"
+    system testpath/"capi_test"
+  end
+end

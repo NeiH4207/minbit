@@ -36,12 +36,12 @@ Because each block is self-contained (with an independent predictor instance, ar
 |---:|---:|---|---|
 | `0` | 4 B | `magic` | ASCII literal `"MBIT"` (`0x4D, 0x42, 0x49, 0x54`) |
 | `4` | 1 B | `version` | Format version: `3` (`1` and `2` accepted by legacy decoder) |
-| `5` | 1 B | `flags` | Bits `[2:0]`: compression level `0..3`. Bits `[7:3]`: reserved, MUST be `0`. |
+| `5` | 1 B | `flags` | Bits `[2:0]`: compression level `0..4` (`4` added in v3.1.0). Bits `[7:3]`: reserved, MUST be `0`. |
 | `6` | 4 B | `max_block_size` | Upper bound (in bytes) on `raw_size` of every block in this stream. MUST satisfy `1 <= max_block_size <= 67,108,864` (`64 MiB`). |
 | `10` | 2 B | `header_crc16` | CRC-16/CCITT-FALSE (polynomial `0x1021`, init `0xFFFF`, unreflected, final XOR `0x0000`) over bytes `0..9`. |
 
 ### Decoder Security Invariants (Header)
-- Decoders MUST validate `magic`, `version`, `header_crc16`, reserved `flags == 0`, `level <= 3`, and `1 <= max_block_size <= 64 MiB` **before** allocating any block buffers.
+- Decoders MUST validate `magic`, `version`, `header_crc16`, reserved `flags == 0`, `level <= 4`, and `1 <= max_block_size <= 64 MiB` **before** allocating any block buffers.
 
 ---
 
@@ -65,7 +65,8 @@ Otherwise, `bflags` introduces a **13-byte Block Header** followed by `comp_size
    - `level == 0`: `FastPredictor` (32 features, 8 ContextMap contexts, 6 Direct, 4 Match, 2 ICM, 3 Linear, 1 Bias; 3 Stage-1 Mixers + 2 APMs).
    - `level == 1`: `Predictor` (`cmap_bits=17`, `match_buf_bits=21`, `match_hash_bits=16`).
    - `level == 2`: `Predictor` (`cmap_bits=19`, `match_buf_bits=23`, `match_hash_bits=18`).
-   - `level == 3`: `Predictor` (`cmap_bits=21`, `match_buf_bits=25`, `match_hash_bits=20`).
+   - `level == 3`: `Predictor` (`cmap_bits=21`, `match_buf_bits=25`, `match_hash_bits=20`, `icm_h3_bits=18`, `icm_h4_bits=19`).
+   - `level == 4` *(v3.1.0 Ultra 64 MiB)*: `Predictor` (`cmap_bits=23`, `match_buf_bits=26`, `match_hash_bits=21`, `icm_h3_bits=21`, `icm_h4_bits=23`).
 2. Decode `raw_size` bytes MSB-first (bits `7` down to `0`) using the 32-bit carryless binary arithmetic decoder (`p in [1..65535]`, `xmid = x1 + ((uint64_t)(x2 - x1) * p) >> 16`, `bit = (x <= xmid) ? 1 : 0`, renormalize while `((x1 ^ x2) & 0xFF000000) == 0`).
 3. If `transform_id != NONE`, apply the exact inverse BCJ filter in-place (Section 5).
 4. Compute IEEE CRC-32 over the restored bytes and verify equality with `block_crc32`. Any mismatch MUST fail decompression immediately.
