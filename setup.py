@@ -35,6 +35,7 @@ def _shared_lib_filename() -> str:
 
 
 def _compile_native_lib(dest_file: Path) -> None:
+    dest_file = dest_file.resolve()
     dest_file.parent.mkdir(parents=True, exist_ok=True)
 
     prebuilt = os.environ.get("MINBIT_PREBUILT_LIB")
@@ -85,6 +86,8 @@ def _compile_native_lib(dest_file: Path) -> None:
             obj = dest_file.parent / "c_api.obj"
             if obj.exists():
                 obj.unlink()
+            if not dest_file.is_file():
+                raise RuntimeError(f"MSVC build did not produce expected DLL: {dest_file}")
             return
         cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
         if not cxx:
