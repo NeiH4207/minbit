@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   package:
@@ -20,28 +22,81 @@ jobs:
           - pkg_name: minbit-macos-arm64
             os: macos-latest
             cmake_args: "-DMINBIT_NATIVE_OPT=OFF"
+            pgo_mode: "clang"
             is_win: false
           - pkg_name: minbit-linux-x86_64
             os: ubuntu-latest
             cmake_args: "-DMINBIT_NATIVE_OPT=OFF"
+            pgo_mode: "gcc"
             is_win: false
           - pkg_name: minbit-windows-x64
             os: windows-latest
             cmake_args: "-DMINBIT_NATIVE_OPT=OFF"
+            pgo_mode: "none"
             is_win: true
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Configure, Build & Test Portable Release
+      - name: Configure, Build & Test Portable Release (with 2-Stage PGO on macOS/Linux)
         shell: bash
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
+          set -euo pipefail
+          EXTRA_CXX_FLAGS=""
+
+          if [ "${{ matrix.pgo_mode }}" = "clang" ] || [ "${{ matrix.pgo_mode }}" = "gcc" ]; then
+            echo "=== Stage 1: Building PGO instrumented binary (${{ matrix.pgo_mode }}) ==="
+            python3 - <<'PY'
+          import json, struct
+          chunks = []
+          # Representative mixed workload: source code, XML/JSON, English prose, and structured binary
+          chunks.append((open("src/main.cpp", "rb").read() + open("README.md", "rb").read())[:163840])
+          chunks.append(json.dumps([{"id": i, "tag": f"node_{i%17}", "val": i * 3.14159} for i in range(1800)]).encode()[:98304])
+          chunks.append(b"".join(struct.pack("<IIHH", i * 4, (i * 2654435761) & 0xFFFFFFFF, i & 0xFFFF, (i * 7) & 0xFFFF) for i in range(6000)))
+          open("pgo_train.bin", "wb").write(b"".join(chunks))
+          PY
+
+            if [ "${{ matrix.pgo_mode }}" = "clang" ]; then
+              cmake -B build_pgo_gen -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }} \
+                -DMINBIT_BUILD_STATIC=OFF \
+                -DCMAKE_CXX_FLAGS="-fprofile-instr-generate" \
+                -DCMAKE_EXE_LINKER_FLAGS="-fprofile-instr-generate" \
+                -DCMAKE_SHARED_LINKER_FLAGS="-fprofile-instr-generate"
+              cmake --build build_pgo_gen --config Release --parallel
+              LLVM_PROFILE_FILE="$PWD/pgo_0.profraw" ./build_pgo_gen/minbit bench pgo_train.bin -0 -T1 >/dev/null
+              LLVM_PROFILE_FILE="$PWD/pgo_2.profraw" ./build_pgo_gen/minbit bench pgo_train.bin -2 -T1 >/dev/null
+              LLVM_PROFILE_FILE="$PWD/pgo_c.profraw" ./build_pgo_gen/test_c_api >/dev/null
+              xcrun llvm-profdata merge -output="$PWD/minbit.profdata" pgo_0.profraw pgo_2.profraw pgo_c.profraw
+              EXTRA_CXX_FLAGS="-fprofile-instr-use=$PWD/minbit.profdata -Wno-profile-instr-unprofiled"
+            else
+              mkdir -p "$PWD/pgo_prof"
+              cmake -B build_pgo_gen -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }} \
+                -DMINBIT_BUILD_STATIC=OFF \
+                -DCMAKE_CXX_FLAGS="-fprofile-generate=$PWD/pgo_prof" \
+                -DCMAKE_EXE_LINKER_FLAGS="-fprofile-generate=$PWD/pgo_prof" \
+                -DCMAKE_SHARED_LINKER_FLAGS="-fprofile-generate=$PWD/pgo_prof"
+              cmake --build build_pgo_gen --config Release --parallel
+              ./build_pgo_gen/minbit bench pgo_train.bin -0 -T1 >/dev/null
+              ./build_pgo_gen/minbit bench pgo_train.bin -2 -T1 >/dev/null
+              ./build_pgo_gen/test_c_api >/dev/null
+              EXTRA_CXX_FLAGS="-fprofile-use=$PWD/pgo_prof -fprofile-correction -Wno-missing-profile"
+            fi
+            rm -rf build_pgo_gen pgo_train.bin pgo_*.profraw
+          fi
+
+          echo "=== Stage 2: Building final portable Release binary ==="
+          if [ -n "$EXTRA_CXX_FLAGS" ]; then
+            cmake -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }} \
+              -DCMAKE_CXX_FLAGS="$EXTRA_CXX_FLAGS"
+          else
+            cmake -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
+          fi
           cmake --build build --config Release --parallel
           ctest --test-dir build --output-on-failure -C Release
           cmake --install build --config Release --prefix "stage/${{ matrix.pkg_name }}"
           cp README.md LICENSE FORMAT.md CHANGELOG.md "stage/${{ matrix.pkg_name }}/"
+          rm -rf "$PWD/pgo_prof" "$PWD/minbit.profdata"
 
       - name: Create Release Archive
         shell: bash
@@ -75,6 +130,14 @@ jobs:
         run: |
           (cd release_assets && sha256sum * > SHA256SUMS.txt)
           cat release_assets/SHA256SUMS.txt
+
+      - name: Attest SLSA Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release_assets/*.tar.gz
+            release_assets/*.zip
+            release_assets/SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

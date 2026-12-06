@@ -142,7 +142,26 @@ def main() -> None:
         subprocess.run([MINBIT, "-q", ds + ".tar.mbit", "-C", out_dir], check=True)
         with open(os.path.join(out_dir, "sample_dir", "sub", "b.json"), "rb") as f:
             assert f.read() == b'{"minbit": "3.4.0"}\n' * 100
-        print("  [OK] shorthand .mbit & .tar.mbit directory streaming CLI (verified)")
+
+        # Verify v3.5.0 --max-entries guard & atomic output cleanup on failure
+        r_ent = subprocess.run(
+            [MINBIT, "-q", ds + ".tar.mbit", "-C", os.path.join(tmpdir, "ent_jail"), "--max-entries", "1"],
+            stderr=subprocess.DEVNULL,
+        )
+        assert r_ent.returncode != 0
+        corrupt_path = os.path.join(tmpdir, "corrupt.mbit")
+        with open(ds + ".tar.mbit", "rb") as f:
+            raw_arc = f.read()
+        with open(corrupt_path, "wb") as f:
+            f.write(raw_arc[:-10])
+        atomic_dst = os.path.join(tmpdir, "should_not_exist.out")
+        r_corrupt = subprocess.run(
+            [MINBIT, "d", "-q", corrupt_path, atomic_dst], stderr=subprocess.DEVNULL
+        )
+        assert r_corrupt.returncode != 0
+        assert not os.path.exists(atomic_dst)
+        assert not any(".minbit.tmp." in fn for fn in os.listdir(tmpdir))
+        print("  [OK] shorthand .mbit, .tar.mbit, --max-entries & atomic cleanup CLI (verified)")
     test_pipe_streaming()
     print("ALL CLI STREAMING & SECURITY FUZZ TESTS PASSED!")
 

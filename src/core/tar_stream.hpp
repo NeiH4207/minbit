@@ -16,7 +16,10 @@
 #include <vector>
 
 #if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace minbit {
@@ -207,10 +210,16 @@ inline uint32_t file_posix_mode(const std::filesystem::path& p, bool is_dir) noe
 
 }  // namespace tar_detail
 
-// Strict Zip-Slip / path-traversal sanitizer for TAR archive entry paths.
+// Strict Zip-Slip / path-traversal / depth sanitizer for TAR archive entry paths.
 // Normalizes a relative POSIX path and rejects absolute paths, Windows drive letters,
-// NUL bytes, and any ".." parent-directory escape component.
-inline std::string validate_tar_relpath(const std::string& raw, bool allow_empty = false) {
+// NUL bytes, excessive path length/depth, and any ".." parent-directory escape component.
+inline std::string validate_tar_relpath(const std::string& raw,
+                                        bool allow_empty = false,
+                                        size_t max_depth = 64u,
+                                        size_t max_path_bytes = 4096u) {
+    if (raw.size() > max_path_bytes) {
+        throw std::runtime_error("minbit tar: entry path exceeds maximum allowed byte length");
+    }
     if (raw.find('\0') != std::string::npos) {
         throw std::runtime_error("minbit tar: rejected entry path containing NUL byte");
     }
@@ -239,6 +248,10 @@ inline std::string validate_tar_relpath(const std::string& raw, bool allow_empty
             throw std::runtime_error("minbit tar: rejected Windows drive component in path: " + raw);
         }
         parts.push_back(std::move(comp));
+        if (max_depth > 0u && parts.size() > max_depth) {
+            throw std::runtime_error("minbit tar: entry path exceeds maximum directory depth (" +
+                                     std::to_string(max_depth) + ")");
+        }
     }
 
     if (parts.empty()) {
@@ -559,12 +572,28 @@ private:
 // -----------------------------------------------------------------------------
 // Security-Hardened Streaming POSIX USTAR/PAX/GNU TAR Extractor (std::ostream)
 // -----------------------------------------------------------------------------
+// Hardened against Zip-Slip ('..'), absolute/drive paths, symlink escapes,
+// TOCTOU symlink races (kernel-level O_NOFOLLOW on POSIX), inode-exhaustion
+// bombs (`max_entries`), path-depth bombs (`max_depth`), and unintended overwrites.
 class TarExtractStreamBuf final : public std::streambuf {
 public:
-    TarExtractStreamBuf(const std::filesystem::path& dest_dir, bool force_overwrite)
+    static constexpr size_t DEFAULT_MAX_ENTRIES = 100000u;
+    static constexpr size_t DEFAULT_MAX_DEPTH = 64u;
+    static constexpr size_t DEFAULT_MAX_PATH_BYTES = 4096u;
+
+    TarExtractStreamBuf(const std::filesystem::path& dest_dir,
+                        bool force_overwrite,
+                        size_t max_entries = DEFAULT_MAX_ENTRIES,
+                        size_t max_depth = DEFAULT_MAX_DEPTH)
         : dest_root_(dest_dir.empty() ? std::filesystem::path(".") : dest_dir),
-          force_(force_overwrite) {
+          force_(force_overwrite),
+          max_entries_(max_entries),
+          max_depth_(max_depth) {
         std::filesystem::create_directories(dest_root_);
+    }
+
+    ~TarExtractStreamBuf() override {
+        close_cur_file_noexcept();
     }
 
     size_t files_extracted() const noexcept { return files_extracted_; }
@@ -573,9 +602,7 @@ public:
 
     // Must be called after decompress_stream completes to verify clean TAR termination.
     void finish() {
-        if (cur_file_.is_open()) {
-            cur_file_.close();
-        }
+        close_cur_file_noexcept();
         if (state_ == State::FILE_DATA || state_ == State::FILE_PAD ||
             state_ == State::META_DATA || state_ == State::META_PAD || hdr_fill_ != 0) {
             throw std::runtime_error("minbit tar: truncated TAR archive inside .mbit stream");
@@ -730,11 +757,18 @@ private:
         }
 
         const bool is_dir = (typeflag == '5') || (!name.empty() && name.back() == '/');
-        const std::string clean_rel = validate_tar_relpath(name, is_dir);
+        const std::string clean_rel =
+            validate_tar_relpath(name, is_dir, max_depth_, DEFAULT_MAX_PATH_BYTES);
         if (clean_rel.empty() && is_dir) {
             // Root "." directory entry — harmless no-op
             return;
         }
+
+        if (max_entries_ > 0u && total_entries_ >= max_entries_) {
+            throw std::runtime_error("minbit tar: archive exceeds max_entries limit (" +
+                                     std::to_string(max_entries_) + ", anti-inode-bomb guard)");
+        }
+        ++total_entries_;
 
         namespace fs = std::filesystem;
         const fs::path rel_p = tar_detail::utf8_to_path(clean_rel);
@@ -753,25 +787,9 @@ private:
                 ensure_no_symlink_components(rel_p.parent_path());
                 fs::create_directories(full_p.parent_path());
             }
-            std::error_code ec;
-            auto existing = fs::symlink_status(full_p, ec);
-            if (!ec && fs::exists(existing)) {
-                if (fs::is_symlink(existing)) {
-                    throw std::runtime_error(
-                        "minbit tar: refused to overwrite existing symlink: " + full_p.string());
-                }
-                if (!force_) {
-                    throw std::runtime_error(
-                        "Refusing to overwrite existing file '" + full_p.string() +
-                        "' (pass -f/--force to overwrite)");
-                }
-            }
             cur_file_path_ = full_p;
             cur_file_mode_ = mode;
-            cur_file_.open(full_p, std::ios::binary | std::ios::trunc);
-            if (!cur_file_) {
-                throw std::runtime_error("minbit tar: cannot create output file: " + full_p.string());
-            }
+            open_cur_file(full_p, mode);
             rem_bytes_ = size;
             pad_bytes_ = static_cast<size_t>((512ULL - (size & 511ULL)) & 511ULL);
             if (rem_bytes_ == 0) {
@@ -813,16 +831,97 @@ private:
             "' for '" + clean_rel + "'");
     }
 
+    void open_cur_file(const std::filesystem::path& full_p, uint32_t mode) {
+#if !defined(_WIN32)
+        int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | (force_ ? O_TRUNC : O_EXCL);
+        const mode_t perms = static_cast<mode_t>((mode & 0777u) ? (mode & 0777u) : 0644u);
+        cur_fd_ = ::open(full_p.c_str(), flags, perms);
+        if (cur_fd_ < 0) {
+            const int err = errno;
+            if (err == EEXIST) {
+                throw std::runtime_error(
+                    "Refusing to overwrite existing file '" + full_p.string() +
+                    "' (pass -f/--force to overwrite)");
+            }
+            if (err == ELOOP) {
+                throw std::runtime_error(
+                    "minbit tar: refused to overwrite existing symlink (O_NOFOLLOW): " + full_p.string());
+            }
+            throw std::runtime_error("minbit tar: cannot create output file: " + full_p.string());
+        }
+#else
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        auto existing = fs::symlink_status(full_p, ec);
+        if (!ec && fs::exists(existing)) {
+            if (fs::is_symlink(existing)) {
+                throw std::runtime_error(
+                    "minbit tar: refused to overwrite existing symlink: " + full_p.string());
+            }
+            if (!force_) {
+                throw std::runtime_error(
+                    "Refusing to overwrite existing file '" + full_p.string() +
+                    "' (pass -f/--force to overwrite)");
+            }
+        }
+        cur_file_.open(full_p, std::ios::binary | std::ios::trunc);
+        if (!cur_file_) {
+            throw std::runtime_error("minbit tar: cannot create output file: " + full_p.string());
+        }
+        (void)mode;
+#endif
+    }
+
+    void write_cur_file(const uint8_t* data, size_t len) {
+#if !defined(_WIN32)
+        size_t off = 0;
+        while (off < len) {
+            const ssize_t w = ::write(cur_fd_, data + off, len - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("minbit tar: disk write error: " + cur_file_path_.string());
+            }
+            off += static_cast<size_t>(w);
+        }
+#else
+        cur_file_.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
+        if (!cur_file_) {
+            throw std::runtime_error("minbit tar: disk write error: " + cur_file_path_.string());
+        }
+#endif
+    }
+
+    void close_cur_file_noexcept() noexcept {
+#if !defined(_WIN32)
+        if (cur_fd_ >= 0) {
+            ::close(cur_fd_);
+            cur_fd_ = -1;
+        }
+#else
+        if (cur_file_.is_open()) {
+            cur_file_.close();
+        }
+#endif
+    }
+
     void finish_current_file() {
+#if !defined(_WIN32)
+        if ((cur_file_mode_ & 0777u) != 0u && cur_fd_ >= 0) {
+            (void)::fchmod(cur_fd_, static_cast<mode_t>(cur_file_mode_ & 0777u));
+        }
+        if (cur_fd_ >= 0) {
+            const int rc = ::close(cur_fd_);
+            cur_fd_ = -1;
+            if (rc != 0) {
+                throw std::runtime_error("minbit tar: error closing file: " + cur_file_path_.string());
+            }
+        }
+#else
         cur_file_.flush();
         if (!cur_file_) {
             throw std::runtime_error("minbit tar: write error closing file: " + cur_file_path_.string());
         }
         cur_file_.close();
-#if !defined(_WIN32)
-        if ((cur_file_mode_ & 0777u) != 0u) {
-            ::chmod(cur_file_path_.c_str(), static_cast<mode_t>(cur_file_mode_ & 0777u));
-        }
 #endif
         ++files_extracted_;
     }
@@ -862,11 +961,7 @@ private:
             } else if (state_ == State::FILE_DATA) {
                 const size_t take = static_cast<size_t>(
                     std::min<uint64_t>(rem_bytes_, len - off));
-                cur_file_.write(reinterpret_cast<const char*>(data + off),
-                                static_cast<std::streamsize>(take));
-                if (!cur_file_) {
-                    throw std::runtime_error("minbit tar: disk write error: " + cur_file_path_.string());
-                }
+                write_cur_file(data + off, take);
                 off += take;
                 rem_bytes_ -= take;
                 if (rem_bytes_ == 0) {
@@ -899,12 +994,19 @@ private:
 
     std::filesystem::path dest_root_;
     bool force_ = false;
+    size_t max_entries_ = DEFAULT_MAX_ENTRIES;
+    size_t max_depth_ = DEFAULT_MAX_DEPTH;
+    size_t total_entries_ = 0;
     State state_ = State::HEADER;
     uint8_t hdr_buf_[512]{};
     size_t hdr_fill_ = 0;
     uint32_t zero_blocks_ = 0;
 
+#if !defined(_WIN32)
+    int cur_fd_ = -1;
+#else
     std::ofstream cur_file_;
+#endif
     std::filesystem::path cur_file_path_;
     uint32_t cur_file_mode_ = 0644u;
     uint64_t rem_bytes_ = 0;

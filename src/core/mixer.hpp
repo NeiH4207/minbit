@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "prob_tables.hpp"
@@ -41,26 +42,44 @@ public:
           num_inputs_(num_inputs),
           padded_inputs_((num_inputs + 15u) & ~15u),  // 16-wide for AVX2 & 2x-unrolled NEON
           num_contexts_(num_contexts),
+          init_row_(padded_inputs_, 0),
           weights_(num_contexts * padded_inputs_, 0),
           counts_(num_contexts, 0) {
         for (int c = 0; c < 512; ++c) {
             lr_tab_[c] = lr_steady + lr_boost / (c + 4);
         }
         if (init_weight != 0) {
-            for (size_t c = 0; c < num_contexts_; ++c) {
-                int16_t* row = &weights_[c * padded_inputs_];
-                for (size_t i = 0; i < num_inputs_; ++i) {
-                    row[i] = init_weight;
-                }
+            for (size_t i = 0; i < num_inputs_; ++i) {
+                init_row_[i] = init_weight;
             }
+            reset();
         }
     }
 
     void set_init_weight(size_t input_idx, int16_t w) noexcept {
         if (input_idx >= num_inputs_) return;
+        init_row_[input_idx] = w;
         for (size_t c = 0; c < num_contexts_; ++c) {
             weights_[c * padded_inputs_ + input_idx] = w;
         }
+    }
+
+    void reset() noexcept {
+        last_ctx_ = 0;
+        last_d_ = 0;
+        last_p_ = 32768;
+        std::memset(counts_.data(), 0, counts_.size() * sizeof(uint16_t));
+        const size_t row_bytes = padded_inputs_ * sizeof(int16_t);
+        for (size_t c = 0; c < num_contexts_; ++c) {
+            std::memcpy(&weights_[c * padded_inputs_], init_row_.data(), row_bytes);
+        }
+    }
+
+    inline void prefetch_ctx(size_t ctx) const noexcept {
+        const int16_t* w = &weights_[ctx * padded_inputs_];
+        prefetch_write(w);
+        if (padded_inputs_ > 32u) prefetch_write(w + 32);
+        if (padded_inputs_ > 64u) prefetch_write(w + 64);
     }
 
     inline uint16_t predict(const int16_t* x, size_t ctx) noexcept {
@@ -1022,6 +1041,7 @@ private:
     int16_t last_d_ = 0;
     uint16_t last_p_ = 32768;
     std::array<int32_t, 512> lr_tab_{};
+    std::vector<int16_t> init_row_;
     std::vector<int16_t> weights_;
     std::vector<uint16_t> counts_;
 };

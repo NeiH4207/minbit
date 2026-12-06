@@ -18,7 +18,7 @@ endif
 
 HEADERS := $(wildcard include/*.h src/core/*.hpp src/models/*.hpp src/transforms/*.hpp src/codec/*.hpp)
 
-.PHONY: all lib test test-c test-py asan asan-c fuzz fuzz-stress cross-simd bench bench-speed bench-canterbury bench-calgary bench-enwik8-10m bench-silesia analyze clean
+.PHONY: all lib test test-c test-py asan asan-c fuzz fuzz-stress fuzz-libfuzzer cross-simd bench bench-speed bench-canterbury bench-calgary bench-enwik8-10m bench-silesia analyze clean
 
 all: build/minbit lib
 
@@ -75,6 +75,11 @@ fuzz-stress: $(HEADERS) src/c_api.cpp tests/fuzz_stress.cpp
 	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -Wall -Wextra -Wpedantic -Iinclude -Isrc -c src/c_api.cpp -o build/c_api_asan.o
 	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -Wall -Wextra -Wpedantic -Iinclude -Isrc tests/fuzz_stress.cpp build/c_api_asan.o -o build/fuzz_stress_asan
 	./build/fuzz_stress_asan
+
+fuzz-libfuzzer: $(HEADERS) src/c_api.cpp tests/fuzz_libfuzzer.cpp
+	@mkdir -p build
+	$(CXX) -std=c++20 -O1 -g -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -pthread -Wall -Wextra -Wpedantic -Iinclude -Isrc tests/fuzz_libfuzzer.cpp src/c_api.cpp -o build/fuzz_libfuzzer
+	./build/fuzz_libfuzzer -max_total_time=15 -max_len=16384
 
 cross-simd:
 	bash tests/test_cross_simd.sh

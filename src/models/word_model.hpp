@@ -19,6 +19,8 @@ class WordModel {
 public:
     static constexpr uint32_t NUM_HASHES = 8;
 
+    void reset() noexcept { *this = WordModel{}; }
+
     inline void update_byte(uint8_t b, size_t next_pos, const MatchModel& mm) noexcept {
         prev_byte2_ = last_byte_;
         last_byte_ = b;

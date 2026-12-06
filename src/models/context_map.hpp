@@ -39,11 +39,43 @@ public:
           mask_((size_t{1} << table_bits) - 1u),
           num_contexts_(num_contexts),
           table_(size_t{1} << table_bits),
-          ctx_(num_contexts),
+          cur_states_(num_contexts, nullptr),
+          last_sidx_(num_contexts, 0),
+          last_ridx_(num_contexts, 0),
+          last_state_(num_contexts, 0),
+          last_byte_(num_contexts, 0),
+          run_bucket_shift_(num_contexts, 0),
+          last_exp_bit_(num_contexts, 0),
           active_runs_(num_contexts, 0),
+          base_hash_(num_contexts, 0),
+          hi_bucket_idx_(num_contexts, 0),
+          lo_bucket_idx_(num_contexts, 0),
+          hi_tag_(num_contexts, 0),
+          lo_tag_(num_contexts, 0),
+          hi_slot_(num_contexts, 0),
           smap_flat_(static_cast<size_t>(num_contexts) * 4u * 256u),
           rmap_flat_(static_cast<size_t>(num_contexts) * 128u) {
+        reset();
+    }
+
+    void reset() noexcept {
         std::memset(table_.data(), 0, table_.size() * sizeof(ContextBucket64));
+        std::fill(cur_states_.begin(), cur_states_.end(), nullptr);
+        std::fill(last_sidx_.begin(), last_sidx_.end(), uint32_t{0});
+        std::fill(last_ridx_.begin(), last_ridx_.end(), uint32_t{0});
+        std::fill(last_state_.begin(), last_state_.end(), uint8_t{0});
+        std::fill(last_byte_.begin(), last_byte_.end(), uint8_t{0});
+        std::fill(run_bucket_shift_.begin(), run_bucket_shift_.end(), uint8_t{0});
+        std::fill(last_exp_bit_.begin(), last_exp_bit_.end(), uint8_t{0});
+        std::fill(active_runs_.begin(), active_runs_.end(), uint8_t{0});
+        std::fill(base_hash_.begin(), base_hash_.end(), uint64_t{0});
+        std::fill(hi_bucket_idx_.begin(), hi_bucket_idx_.end(), size_t{0});
+        std::fill(lo_bucket_idx_.begin(), lo_bucket_idx_.end(), size_t{0});
+        std::fill(hi_tag_.begin(), hi_tag_.end(), uint16_t{0});
+        std::fill(lo_tag_.begin(), lo_tag_.end(), uint16_t{0});
+        std::fill(hi_slot_.begin(), hi_slot_.end(), uint8_t{0});
+        num_active_runs_ = 0;
+        nib_node_ = 0;
 
         // Initialize flat 4-slice StateMaps from BitHistory priors.
         // State 0 is fixed at p = 0.5 (stretch == 0) so predict() is 100% branchless!
@@ -73,103 +105,172 @@ public:
     }
 
     inline void set_hash(uint32_t idx, uint64_t h) noexcept {
-        ctx_[idx].base_hash = h;
+        base_hash_[idx] = h;
+    }
+
+    // Phase 1 of byte-start lookup: hash & issue parallel hardware prefetches early
+    // so DRAM latency overlaps with independent models (Match/Direct/Indirect/Linear).
+    void prefetch_byte() noexcept {
+        const uint64_t* bh = base_hash_.data();
+        size_t* hidx = hi_bucket_idx_.data();
+        uint16_t* htag = hi_tag_.data();
+        ContextBucket64* tbl = table_.data();
+        const size_t mask = mask_;
+        for (uint32_t i = 0; i < num_contexts_; ++i) {
+            const uint64_t h = mix64(bh[i] ^
+                                     (static_cast<uint64_t>(i + 1) * 0x9e3779b97f4a7c15ULL));
+            const size_t bidx = static_cast<size_t>(h & mask);
+            hidx[i] = bidx;
+            htag[i] = static_cast<uint16_t>((h >> 48) | 1u);
+            prefetch_write(&tbl[bidx]);
+        }
+    }
+
+    // Phase 2 of byte-start lookup: bind warm prefetched buckets.
+    void finish_begin_byte() noexcept {
+        const size_t* hidx = hi_bucket_idx_.data();
+        const uint16_t* htag = hi_tag_.data();
+        uint8_t* hslot = hi_slot_.data();
+        uint8_t** cur = cur_states_.data();
+        uint8_t* lbyte = last_byte_.data();
+        uint8_t* rshift = run_bucket_shift_.data();
+        uint8_t* aruns = active_runs_.data();
+        ContextBucket64* tbl = table_.data();
+
+        uint32_t nactive = 0;
+        for (uint32_t i = 0; i < num_contexts_; ++i) {
+            ContextBucket64& b = tbl[hidx[i]];
+            const int slot = find_or_alloc(b, htag[i]);
+            hslot[i] = static_cast<uint8_t>(slot);
+            cur[i] = b.states[slot];
+            lbyte[i] = b.last_byte[slot];
+            const uint8_t rc = b.run_count[slot];
+            rshift[i] = static_cast<uint8_t>(run_bucket(rc) << 4);
+            if (rc > 0) {
+                aruns[nactive++] = static_cast<uint8_t>(i);
+            }
+        }
+        num_active_runs_ = nactive;
+        nib_node_ = 0;
     }
 
     void begin_byte() noexcept {
-        for (uint32_t i = 0; i < num_contexts_; ++i) {
-            const uint64_t h = mix64(ctx_[i].base_hash ^
-                                     (static_cast<uint64_t>(i + 1) * 0x9e3779b97f4a7c15ULL));
-            ctx_[i].hi_bucket_idx = static_cast<size_t>(h & mask_);
-            ctx_[i].hi_tag = static_cast<uint16_t>((h >> 48) | 1u);
-            prefetch_write(&table_[ctx_[i].hi_bucket_idx]);
-        }
+        prefetch_byte();
+        finish_begin_byte();
+    }
 
-        num_active_runs_ = 0;
+    // Phase 1 of low-nibble lookup: called at top of bit_pos==3 update so DRAM fetches
+    // overlap completely with bit-3 APM/Mixer/Model updates (~400-600 cycles)!
+    void prefetch_low_nibble(uint8_t hi_nibble) noexcept {
+        const uint64_t nib_salt = static_cast<uint64_t>(hi_nibble + 17u) * 0x517cc1b727220a95ULL;
+        const uint64_t* bh = base_hash_.data();
+        size_t* lidx = lo_bucket_idx_.data();
+        uint16_t* ltag = lo_tag_.data();
+        ContextBucket64* tbl = table_.data();
+        const size_t mask = mask_;
         for (uint32_t i = 0; i < num_contexts_; ++i) {
-            auto& c = ctx_[i];
-            ContextBucket64& b = table_[c.hi_bucket_idx];
-            const int slot = find_or_alloc(b, c.hi_tag);
-            c.hi_slot = static_cast<uint8_t>(slot);
-            c.cur_states = b.states[slot];
-            c.last_byte = b.last_byte[slot];
-            const uint8_t rc = b.run_count[slot];
-            c.run_bucket_shift = static_cast<uint8_t>(run_bucket(rc) << 4);
-            c.nib_node = 0;
-            if (rc > 0) {
-                active_runs_[num_active_runs_++] = static_cast<uint8_t>(i);
-            }
+            const uint64_t h = mix64(bh[i] ^ nib_salt ^
+                                     (static_cast<uint64_t>(i + 1) * 0xbf58476d1ce4e5b9ULL));
+            const size_t bidx = static_cast<size_t>(h & mask);
+            lidx[i] = bidx;
+            uint16_t tag = static_cast<uint16_t>((h >> 48) & 0xFFFEu);
+            if (tag == 0u) tag = 2u;
+            ltag[i] = tag;
+            prefetch_write(&tbl[bidx]);
         }
+    }
+
+    // Phase 2 of low-nibble lookup: called at start of bit_pos==4 predict().
+    void finish_low_nibble() noexcept {
+        const size_t* lidx = lo_bucket_idx_.data();
+        const uint16_t* ltag = lo_tag_.data();
+        uint8_t** cur = cur_states_.data();
+        ContextBucket64* tbl = table_.data();
+        for (uint32_t i = 0; i < num_contexts_; ++i) {
+            ContextBucket64& b = tbl[lidx[i]];
+            const int slot = find_or_alloc(b, ltag[i]);
+            cur[i] = b.states[slot];
+        }
+        nib_node_ = 0;
     }
 
     void begin_low_nibble(uint8_t hi_nibble) noexcept {
-        const uint64_t nib_salt = static_cast<uint64_t>(hi_nibble + 17u) * 0x517cc1b727220a95ULL;
-        for (uint32_t i = 0; i < num_contexts_; ++i) {
-            const uint64_t h = mix64(ctx_[i].base_hash ^ nib_salt ^
-                                     (static_cast<uint64_t>(i + 1) * 0xbf58476d1ce4e5b9ULL));
-            ctx_[i].lo_bucket_idx = static_cast<size_t>(h & mask_);
-            uint16_t tag = static_cast<uint16_t>((h >> 48) & 0xFFFEu);
-            if (tag == 0u) tag = 2u;
-            ctx_[i].lo_tag = tag;
-            prefetch_write(&table_[ctx_[i].lo_bucket_idx]);
-        }
+        prefetch_low_nibble(hi_nibble);
+        finish_low_nibble();
+    }
 
+    // Prefetch hi_buckets one bit early (at bit_pos==6) so bit_pos==7 run-counter commit
+    // avoids 24 L3/DRAM misses on the 32..512 MiB context table!
+    inline void prefetch_hi_buckets() const noexcept {
+        const size_t* hidx = hi_bucket_idx_.data();
+        const ContextBucket64* tbl = table_.data();
         for (uint32_t i = 0; i < num_contexts_; ++i) {
-            auto& c = ctx_[i];
-            ContextBucket64& b = table_[c.lo_bucket_idx];
-            const int slot = find_or_alloc(b, c.lo_tag);
-            c.cur_states = b.states[slot];
-            c.nib_node = 0;
+            prefetch_write(&tbl[hidx[i]]);
         }
     }
 
-    // Completely branchless StateMap prediction + compact active-run loop.
+    // Completely branchless StateMap prediction + compact active-run loop (SoA L1 layout).
     inline size_t predict(int bit_pos, int16_t* out) noexcept {
-        const size_t sl = static_cast<size_t>(bit_pos >> 1);
-        const size_t bp_shift = static_cast<size_t>(bit_pos) << 1;
+        const uint32_t sl = static_cast<uint32_t>(bit_pos >> 1);
+        const uint32_t bp_shift = static_cast<uint32_t>(bit_pos) << 1;
         const int bit_shift = 7 - bit_pos;
+        const uint8_t node = nib_node_;
+
+        uint8_t* const* cur = cur_states_.data();
+        uint8_t* lst = last_state_.data();
+        uint32_t* lsidx = last_sidx_.data();
+        const uint32_t* smap = smap_flat_.data();
 
         // Loop 1: 100% branchless bit-history StateMap predictions (state 0 => stretch12(2048) == 0)
         for (uint32_t i = 0; i < num_contexts_; ++i) {
-            auto& c = ctx_[i];
-            const uint8_t st = c.cur_states[c.nib_node];
-            c.last_state = st;
-            const size_t sidx = ((static_cast<size_t>(i) * 4u + sl) << 8) | st;
-            c.last_sidx = sidx;
-            const uint32_t p12 = smap_flat_[sidx] >> 20;
+            const uint8_t st = cur[i][node];
+            lst[i] = st;
+            const uint32_t sidx = ((i * 4u + sl) << 8) | st;
+            lsidx[i] = sidx;
+            const uint32_t p12 = smap[sidx] >> 20;
             out[static_cast<size_t>(i) * 2u] = pt_.stretch12(static_cast<int>(p12));
             out[static_cast<size_t>(i) * 2u + 1u] = 0;
         }
 
         // Loop 2: Only iterate over still-matching byte runs (shrinks rapidly across bits 0..7)
-        for (uint32_t r = 0; r < num_active_runs_; ++r) {
-            const uint32_t i = active_runs_[r];
-            auto& c = ctx_[i];
-            const uint32_t exp_bit = (static_cast<uint32_t>(c.last_byte) >> bit_shift) & 1u;
-            const size_t ridx = (static_cast<size_t>(i) << 7) |
-                                static_cast<size_t>(c.run_bucket_shift) |
-                                bp_shift |
-                                static_cast<size_t>(exp_bit);
-            c.last_ridx = ridx;
-            c.last_exp_bit = static_cast<uint8_t>(exp_bit);
-            const uint32_t p16 = rmap_flat_[ridx] >> 16;
+        const uint8_t* aruns = active_runs_.data();
+        const uint8_t* lbyte = last_byte_.data();
+        const uint8_t* rshift = run_bucket_shift_.data();
+        uint32_t* lridx = last_ridx_.data();
+        uint8_t* lexp = last_exp_bit_.data();
+        const uint32_t* rmap = rmap_flat_.data();
+        const uint32_t nactive = num_active_runs_;
+        for (uint32_t r = 0; r < nactive; ++r) {
+            const uint32_t i = aruns[r];
+            const uint32_t exp_bit = (static_cast<uint32_t>(lbyte[i]) >> bit_shift) & 1u;
+            const uint32_t ridx = (i << 7) | static_cast<uint32_t>(rshift[i]) | bp_shift | exp_bit;
+            lridx[i] = ridx;
+            lexp[i] = static_cast<uint8_t>(exp_bit);
+            const uint32_t p16 = rmap[ridx] >> 16;
             out[static_cast<size_t>(i) * 2u + 1u] = pt_.stretch16(static_cast<int>(p16));
         }
 
         return static_cast<size_t>(num_contexts_) * 2u;
     }
 
-    // Completely branchless StateMap update + compact active-run update + hoisted bit_pos==7 commit.
+    // Fast StateMap update + compact active-run update + hoisted bit_pos==7 commit.
     inline void update(int bit_pos, int y, uint8_t full_byte) noexcept {
         const int32_t target = y ? (1 << 22) : 0;
+        const uint8_t node = nib_node_;
+        const uint8_t* bh_next = bh_.next_table(y);
 
-        // Loop 1: 100% branchless StateMap & FSM state transitions
+        uint8_t* const* cur = cur_states_.data();
+        const uint8_t* lst = last_state_.data();
+        const uint32_t* lsidx = last_sidx_.data();
+        uint32_t* smap = smap_flat_.data();
+
+        // Loop 1: StateMap & FSM state transitions (branchless on state, single-lookup bh_next)
         for (uint32_t i = 0; i < num_contexts_; ++i) {
-            auto& c = ctx_[i];
-            const uint32_t nz = (c.last_state != 0u) ? 1u : 0u;
+            const uint8_t st = lst[i];
+            const uint32_t nz = (st != 0u) ? 1u : 0u;
             const int32_t mask = -static_cast<int32_t>(nz);
 
-            uint32_t& entry = smap_flat_[c.last_sidx];
+            uint32_t& entry = smap[lsidx[i]];
             uint32_t n = entry & 1023u;
             uint32_t p22 = entry >> 10;
             n += (n < SMAP_LIMIT) ? nz : 0u;
@@ -178,16 +279,20 @@ public:
             const int32_t next_p = std::clamp(static_cast<int32_t>(p22) + step, 1, (1 << 22) - 1);
             entry = (static_cast<uint32_t>(next_p) << 10) | n;
 
-            c.cur_states[c.nib_node] = bh_.next(c.last_state, y);
-            c.nib_node = static_cast<uint8_t>((c.nib_node << 1) + 1 + y);
+            cur[i][node] = bh_next[st];
         }
+        nib_node_ = static_cast<uint8_t>((node << 1) + 1 + y);
 
         // Loop 2: Update active byte-run maps and compact active list in-place
+        uint8_t* aruns = active_runs_.data();
+        const uint32_t* lridx = last_ridx_.data();
+        const uint8_t* lexp = last_exp_bit_.data();
+        uint32_t* rmap = rmap_flat_.data();
+        const uint32_t nactive = num_active_runs_;
         uint32_t kept = 0;
-        for (uint32_t r = 0; r < num_active_runs_; ++r) {
-            const uint32_t i = active_runs_[r];
-            auto& c = ctx_[i];
-            uint32_t& entry = rmap_flat_[c.last_ridx];
+        for (uint32_t r = 0; r < nactive; ++r) {
+            const uint32_t i = aruns[r];
+            uint32_t& entry = rmap[lridx[i]];
             uint32_t n = entry & 1023u;
             uint32_t p22 = entry >> 10;
             if (n < RMAP_LIMIT) ++n;
@@ -198,25 +303,29 @@ public:
                 1, (1 << 22) - 1);
             entry = (static_cast<uint32_t>(next_p) << 10) | n;
 
-            if (y == c.last_exp_bit) {
-                active_runs_[kept++] = static_cast<uint8_t>(i);
+            if (y == lexp[i]) {
+                aruns[kept++] = static_cast<uint8_t>(i);
             }
         }
         num_active_runs_ = kept;
 
-        // Loop 3: Hoisted byte-end run-counter update (runs once every 8 bits)
+        // Loop 3: Hoisted byte-end run-counter update (runs once every 8 bits; buckets prefetched at bit 6)
         if (bit_pos == 7) {
+            const size_t* hidx = hi_bucket_idx_.data();
+            const uint16_t* htag = hi_tag_.data();
+            const uint8_t* hslot = hi_slot_.data();
+            ContextBucket64* tbl = table_.data();
             for (uint32_t i = 0; i < num_contexts_; ++i) {
-                auto& c = ctx_[i];
-                ContextBucket64& b = table_[c.hi_bucket_idx];
-                if (b.tag[c.hi_slot] == c.hi_tag) {
-                    if (b.run_count[c.hi_slot] > 0 && b.last_byte[c.hi_slot] == full_byte) {
-                        if (b.run_count[c.hi_slot] < 255u) {
-                            ++b.run_count[c.hi_slot];
+                ContextBucket64& b = tbl[hidx[i]];
+                const uint8_t sl = hslot[i];
+                if (b.tag[sl] == htag[i]) {
+                    if (b.run_count[sl] > 0 && b.last_byte[sl] == full_byte) {
+                        if (b.run_count[sl] < 255u) {
+                            ++b.run_count[sl];
                         }
                     } else {
-                        b.last_byte[c.hi_slot] = full_byte;
-                        b.run_count[c.hi_slot] = 1u;
+                        b.last_byte[sl] = full_byte;
+                        b.run_count[sl] = 1u;
                     }
                 }
             }
@@ -227,23 +336,6 @@ public:
     size_t num_features() const noexcept { return static_cast<size_t>(num_contexts_) * 2u; }
 
 private:
-    struct ActiveCtx {
-        uint64_t base_hash = 0;
-        size_t hi_bucket_idx = 0;
-        size_t lo_bucket_idx = 0;
-        size_t last_sidx = 0;
-        size_t last_ridx = 0;
-        uint8_t* cur_states = nullptr;
-        uint16_t hi_tag = 0;
-        uint16_t lo_tag = 0;
-        uint8_t hi_slot = 0;
-        uint8_t nib_node = 0;
-        uint8_t last_state = 0;
-        uint8_t last_byte = 0;
-        uint8_t run_bucket_shift = 0;
-        uint8_t last_exp_bit = 0;
-    };
-
     static inline uint32_t run_bucket(uint8_t rc) noexcept {
         if (rc <= 1) return 0;
         if (rc <= 2) return 1;
@@ -299,9 +391,27 @@ private:
     size_t mask_;
     uint32_t num_contexts_;
     uint32_t num_active_runs_ = 0;
+    uint8_t nib_node_ = 0;
     std::vector<ContextBucket64> table_;
-    std::vector<ActiveCtx> ctx_;
+
+    // Hot per-bit SoA arrays (compact L1 working set)
+    std::vector<uint8_t*> cur_states_;
+    std::vector<uint32_t> last_sidx_;
+    std::vector<uint32_t> last_ridx_;
+    std::vector<uint8_t> last_state_;
+    std::vector<uint8_t> last_byte_;
+    std::vector<uint8_t> run_bucket_shift_;
+    std::vector<uint8_t> last_exp_bit_;
     std::vector<uint8_t> active_runs_;
+
+    // Cold per-byte SoA arrays
+    std::vector<uint64_t> base_hash_;
+    std::vector<size_t> hi_bucket_idx_;
+    std::vector<size_t> lo_bucket_idx_;
+    std::vector<uint16_t> hi_tag_;
+    std::vector<uint16_t> lo_tag_;
+    std::vector<uint8_t> hi_slot_;
+
     std::vector<uint32_t> smap_flat_;
     std::vector<uint32_t> rmap_flat_;
 };

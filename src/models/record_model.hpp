@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "../core/hash.hpp"
@@ -35,6 +36,27 @@ public:
           qpos1_(32768, 0),
           qpos2_(32768, 0),
           qvotes_(MAX_STRIDE + 1u, 0) {}
+
+    void reset() noexcept {
+        std::memset(cpos1_.data(), 0, cpos1_.size() * sizeof(size_t));
+        std::memset(cpos2_.data(), 0, cpos2_.size() * sizeof(size_t));
+        std::memset(votes_.data(), 0, votes_.size() * sizeof(uint16_t));
+        std::memset(qpos1_.data(), 0, qpos1_.size() * sizeof(size_t));
+        std::memset(qpos2_.data(), 0, qpos2_.size() * sizeof(size_t));
+        std::memset(qvotes_.data(), 0, qvotes_.size() * sizeof(uint16_t));
+        r1_ = 4;
+        r2_ = 8;
+        r_row_ = 16;
+        sx_ = 1;
+        u16_le_mode_ = 0;
+        col_ = 0;
+        r1_score_ = 0;
+        r2_score_ = 0;
+        r_row_score_ = 0;
+        amdf_locked_ = false;
+        mae_r1_ = 32 << 11;
+        mae_row_ = 32 << 11;
+    }
 
     // Called once after each completed byte b1 at position `pos` (= mm.pos() after commit).
     inline void update_byte(uint8_t b1, uint8_t b2, uint8_t b3, const MatchModel& mm) noexcept {

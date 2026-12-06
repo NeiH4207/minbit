@@ -268,7 +268,31 @@ public:
             std::vector<std::pair<std::string, double>> importance;
         };
 
-        auto process_block = [&](EncJob&& job) -> EncResult {
+        // Reusable per-worker predictor cache (avoids repeated mmap/munmap page-fault storms across blocks).
+        struct WorkerState {
+            std::unique_ptr<FastPredictor> fast_pred;
+            std::unique_ptr<Predictor> full_pred;
+
+            FastPredictor& acquire_fast() {
+                if (!fast_pred) {
+                    fast_pred = std::make_unique<FastPredictor>();
+                } else {
+                    fast_pred->reset();
+                }
+                return *fast_pred;
+            }
+
+            Predictor& acquire_full(int lvl) {
+                if (!full_pred) {
+                    full_pred = std::make_unique<Predictor>(PredictorConfig::from_level(lvl));
+                } else {
+                    full_pred->reset();
+                }
+                return *full_pred;
+            }
+        };
+
+        auto process_block = [&](EncJob&& job, WorkerState& ws) -> EncResult {
             EncResult res;
             const uint8_t* bsrc = job.raw.data();
             const size_t bsz = job.raw.size();
@@ -298,35 +322,39 @@ public:
             };
 
             if (level == 0) {
-                FastPredictor pred;
+                FastPredictor& pred = ws.acquire_fast();
                 ArithmeticEncoder enc(payload);
-                for (size_t i = 0; i < bsz; ++i) {
-                    const uint8_t b = src[i];
-                    for (int bit = 7; bit >= 0; --bit) {
-                        const uint16_t p = pred.predict();
-                        const int y = (b >> bit) & 1;
-                        enc.encode_bit(y, p);
-                        pred.update(y);
+                size_t i = 0;
+                while (i < bsz) {
+                    const size_t end = has_progress ? std::min(bsz, i + PROG_STEP) : bsz;
+                    for (; i < end; ++i) {
+                        const uint8_t b = src[i];
+                        for (int bit = 7; bit >= 0; --bit) {
+                            const uint16_t p = pred.predict();
+                            const int y = (b >> bit) & 1;
+                            enc.encode_bit(y, p);
+                            pred.update(y);
+                        }
                     }
-                    if (has_progress && ((i + 1u) & (PROG_STEP - 1u)) == 0u) {
-                        bump_progress(i + 1u);
-                    }
+                    if (has_progress) bump_progress(i);
                 }
                 enc.finish();
             } else {
-                Predictor pred(PredictorConfig::from_level(level));
+                Predictor& pred = ws.acquire_full(level);
                 ArithmeticEncoder enc(payload);
-                for (size_t i = 0; i < bsz; ++i) {
-                    const uint8_t b = src[i];
-                    for (int bit = 7; bit >= 0; --bit) {
-                        const uint16_t p = pred.predict();
-                        const int y = (b >> bit) & 1;
-                        enc.encode_bit(y, p);
-                        pred.update(y);
+                size_t i = 0;
+                while (i < bsz) {
+                    const size_t end = has_progress ? std::min(bsz, i + PROG_STEP) : bsz;
+                    for (; i < end; ++i) {
+                        const uint8_t b = src[i];
+                        for (int bit = 7; bit >= 0; --bit) {
+                            const uint16_t p = pred.predict();
+                            const int y = (b >> bit) & 1;
+                            enc.encode_bit(y, p);
+                            pred.update(y);
+                        }
                     }
-                    if (has_progress && ((i + 1u) & (PROG_STEP - 1u)) == 0u) {
-                        bump_progress(i + 1u);
-                    }
+                    if (has_progress) bump_progress(i);
                 }
                 enc.finish();
                 if (job.seq == 0 && opt.collect_importance) {
@@ -374,6 +402,7 @@ public:
         uint32_t actual_workers = 1u;
         if (threads <= 1u) {
             std::vector<uint8_t> buf(block_size);
+            WorkerState ws;
             uint64_t seq = 0;
             while (true) {
                 const size_t got = read_up_to(in, buf.data(), block_size);
@@ -384,7 +413,7 @@ public:
                 EncJob job;
                 job.seq = seq;
                 job.raw.assign(buf.data(), buf.data() + got);
-                EncResult res = process_block(std::move(job));
+                EncResult res = process_block(std::move(job), ws);
                 emit_block(res, seq);
                 ++seq;
             }
@@ -422,6 +451,7 @@ public:
             for (uint32_t t = 0; t < threads; ++t) {
                 pool.emplace_back([&]() {
                     try {
+                        WorkerState ws;
                         while (true) {
                             EncJob job;
                             {
@@ -432,7 +462,7 @@ public:
                                 ready_q.pop_front();
                             }
                             const uint64_t seq = job.seq;
-                            EncResult res = process_block(std::move(job));
+                            EncResult res = process_block(std::move(job), ws);
                             {
                                 std::lock_guard<std::mutex> lk(mtx);
                                 done_map.emplace(seq, std::move(res));
@@ -612,7 +642,31 @@ public:
             std::vector<uint8_t> payload;
         };
 
-        auto decode_block = [&](const DecJob& job) -> std::vector<uint8_t> {
+        // Reusable per-worker decoder predictor cache (eliminates per-block mmap/munmap overhead).
+        struct DecWorkerState {
+            std::unique_ptr<FastPredictor> fast_pred;
+            std::unique_ptr<Predictor> full_pred;
+
+            FastPredictor& acquire_fast() {
+                if (!fast_pred) {
+                    fast_pred = std::make_unique<FastPredictor>();
+                } else {
+                    fast_pred->reset();
+                }
+                return *fast_pred;
+            }
+
+            Predictor& acquire_full(int lvl) {
+                if (!full_pred) {
+                    full_pred = std::make_unique<Predictor>(PredictorConfig::from_level(lvl));
+                } else {
+                    full_pred->reset();
+                }
+                return *full_pred;
+            }
+        };
+
+        auto decode_block = [&](const DecJob& job, DecWorkerState& ws) -> std::vector<uint8_t> {
             std::vector<uint8_t> raw(job.raw_size);
             size_t reported = 0;
             auto bump_dec_progress = [&](size_t cur) {
@@ -628,36 +682,40 @@ public:
                 if (has_dec_progress) bump_dec_progress(job.raw_size);
             } else {
                 if (level == 0) {
-                    FastPredictor pred;
+                    FastPredictor& pred = ws.acquire_fast();
                     ArithmeticDecoder dec(job.payload.data(), job.payload.size());
-                    for (size_t i = 0; i < job.raw_size; ++i) {
-                        uint8_t b = 0;
-                        for (int bit = 7; bit >= 0; --bit) {
-                            const uint16_t p = pred.predict();
-                            const int y = dec.decode_bit(p);
-                            pred.update(y);
-                            b = static_cast<uint8_t>((b << 1) | y);
+                    size_t i = 0;
+                    while (i < job.raw_size) {
+                        const size_t end = has_dec_progress ? std::min<size_t>(job.raw_size, i + DEC_PROG_STEP) : job.raw_size;
+                        for (; i < end; ++i) {
+                            uint8_t b = 0;
+                            for (int bit = 7; bit >= 0; --bit) {
+                                const uint16_t p = pred.predict();
+                                const int y = dec.decode_bit(p);
+                                pred.update(y);
+                                b = static_cast<uint8_t>((b << 1) | y);
+                            }
+                            raw[i] = b;
                         }
-                        raw[i] = b;
-                        if (has_dec_progress && ((i + 1u) & (DEC_PROG_STEP - 1u)) == 0u) {
-                            bump_dec_progress(i + 1u);
-                        }
+                        if (has_dec_progress) bump_dec_progress(i);
                     }
                 } else {
-                    Predictor pred(PredictorConfig::from_level(level));
+                    Predictor& pred = ws.acquire_full(level);
                     ArithmeticDecoder dec(job.payload.data(), job.payload.size());
-                    for (size_t i = 0; i < job.raw_size; ++i) {
-                        uint8_t b = 0;
-                        for (int bit = 7; bit >= 0; --bit) {
-                            const uint16_t p = pred.predict();
-                            const int y = dec.decode_bit(p);
-                            pred.update(y);
-                            b = static_cast<uint8_t>((b << 1) | y);
+                    size_t i = 0;
+                    while (i < job.raw_size) {
+                        const size_t end = has_dec_progress ? std::min<size_t>(job.raw_size, i + DEC_PROG_STEP) : job.raw_size;
+                        for (; i < end; ++i) {
+                            uint8_t b = 0;
+                            for (int bit = 7; bit >= 0; --bit) {
+                                const uint16_t p = pred.predict();
+                                const int y = dec.decode_bit(p);
+                                pred.update(y);
+                                b = static_cast<uint8_t>((b << 1) | y);
+                            }
+                            raw[i] = b;
                         }
-                        raw[i] = b;
-                        if (has_dec_progress && ((i + 1u) & (DEC_PROG_STEP - 1u)) == 0u) {
-                            bump_dec_progress(i + 1u);
-                        }
+                        if (has_dec_progress) bump_dec_progress(i);
                     }
                 }
                 if (has_dec_progress && reported < job.raw_size) {
@@ -744,11 +802,12 @@ public:
 
         uint32_t actual_workers = 1u;
         if (threads <= 1u) {
+            DecWorkerState ws;
             uint64_t seq = 0;
             while (true) {
                 DecJob job;
                 if (!read_next_job(seq, job)) break;
-                auto raw = decode_block(job);
+                auto raw = decode_block(job, ws);
                 write_exact(out, raw.data(), raw.size());
                 xxh.update(raw.data(), raw.size());
                 emitted_raw += raw.size();
@@ -765,7 +824,8 @@ public:
                 const bool has_second = read_next_job(1, second_job);
                 if (!has_second) {
                     // Single-block archive: decode directly on calling thread
-                    auto raw = decode_block(first_job);
+                    DecWorkerState ws;
+                    auto raw = decode_block(first_job, ws);
                     write_exact(out, raw.data(), raw.size());
                     xxh.update(raw.data(), raw.size());
                     emitted_raw += raw.size();
@@ -807,6 +867,7 @@ public:
                     for (uint32_t t = 0; t < threads; ++t) {
                         pool.emplace_back([&]() {
                             try {
+                                DecWorkerState ws;
                                 while (true) {
                                     DecJob job;
                                     {
@@ -817,7 +878,7 @@ public:
                                         ready_q.pop_front();
                                     }
                                     const uint64_t seq = job.seq;
-                                    auto raw = decode_block(job);
+                                    auto raw = decode_block(job, ws);
                                     {
                                         std::lock_guard<std::mutex> lk(mtx);
                                         done_map.emplace(seq, std::move(raw));

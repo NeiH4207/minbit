@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "../core/bit_history.hpp"
@@ -32,6 +33,19 @@ public:
           st_bit_(16384, 0),
           st_run_(16 * 256, 0),
           smap_flat_(NUM_FEATURES * 256u) {
+        reset();
+    }
+
+    void reset() noexcept {
+        std::memset(st0_.data(), 0, st0_.size());
+        std::memset(st1_.data(), 0, st1_.size());
+        std::memset(st_s2_.data(), 0, st_s2_.size());
+        std::memset(st_s3_.data(), 0, st_s3_.size());
+        std::memset(st_s4_.data(), 0, st_s4_.size());
+        std::memset(st_d1_.data(), 0, st_d1_.size());
+        std::memset(st_cls_.data(), 0, st_cls_.size());
+        std::memset(st_bit_.data(), 0, st_bit_.size());
+        std::memset(st_run_.data(), 0, st_run_.size());
         for (size_t i = 0; i < NUM_FEATURES; ++i) {
             uint32_t* row = &smap_flat_[i * 256u];
             for (int s = 0; s < 256; ++s) {
@@ -39,6 +53,12 @@ public:
                 row[s] = (p22 << 10) | 0u;
             }
         }
+        idx_.fill(0);
+        st_.fill(0);
+        b1_ = b2_ = b3_ = b4_ = d1_ = 0;
+        cls3_ = 0;
+        run_b_ = 0;
+        bit_hist_ = 0;
     }
 
     inline void begin_byte(uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4,
@@ -99,15 +119,16 @@ public:
             entry = (static_cast<uint32_t>(next_p) << 10) | n;
         }
 
-        st0_[idx_[0]] = bh_.next(st_[0], y);
-        st1_[idx_[1]] = bh_.next(st_[1], y);
-        st_s2_[idx_[2]] = bh_.next(st_[2], y);
-        st_s3_[idx_[3]] = bh_.next(st_[3], y);
-        st_s4_[idx_[4]] = bh_.next(st_[4], y);
-        st_d1_[idx_[5]] = bh_.next(st_[5], y);
-        st_cls_[idx_[6]] = bh_.next(st_[6], y);
-        st_bit_[idx_[7]] = bh_.next(st_[7], y);
-        st_run_[idx_[8]] = bh_.next(st_[8], y);
+        const uint8_t* bh_next = bh_.next_table(y);
+        st0_[idx_[0]] = bh_next[st_[0]];
+        st1_[idx_[1]] = bh_next[st_[1]];
+        st_s2_[idx_[2]] = bh_next[st_[2]];
+        st_s3_[idx_[3]] = bh_next[st_[3]];
+        st_s4_[idx_[4]] = bh_next[st_[4]];
+        st_d1_[idx_[5]] = bh_next[st_[5]];
+        st_cls_[idx_[6]] = bh_next[st_[6]];
+        st_bit_[idx_[7]] = bh_next[st_[7]];
+        st_run_[idx_[8]] = bh_next[st_[8]];
 
         bit_hist_ = ((bit_hist_ << 1) | static_cast<uint32_t>(y)) & 16383u;
     }

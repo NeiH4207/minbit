@@ -53,7 +53,7 @@ __all__ = [
     "open",
 ]
 
-__version__ = "3.4.0"
+__version__ = "3.5.0"
 MINBIT_FORMAT_VERSION = 3
 MINBIT_MAX_LEVEL = 4
 MINBIT_MIN_BLOCK_SIZE = 32 * 1024
@@ -598,7 +598,7 @@ def _to_stats(st: _CStats) -> Stats:
 
 
 def version() -> str:
-    """Return the native libminbit version string (e.g. '3.4.0')."""
+    """Return the native libminbit version string (e.g. '3.5.0')."""
     return _get_lib().minbit_version_string().decode("ascii")
 
 
@@ -1337,6 +1337,8 @@ def extract_dir(
     dst_dir: PathLike = ".",
     *,
     force: bool = False,
+    max_entries: int = 100_000,
+    max_depth: int = 64,
     threads: int = 0,
     max_output_bytes: int = 0,
     reject_trailing_bytes: bool = True,
@@ -1346,7 +1348,7 @@ def extract_dir(
     """Safely stream-extract a `.tar.mbit` archive into `dst_dir` with bounded RAM.
 
     Blocks Zip-Slip ('..'), absolute/drive paths, symlink escapes, symlink-component
-    traversal, unsafe device nodes, and existing-file overwrites unless `force=True`.
+    traversal, inode/depth bombs, unsafe device nodes, and overwrites unless `force=True`.
     """
     from ._tar import extract_tar_stream
 
@@ -1359,7 +1361,9 @@ def extract_dir(
         max_memory_bytes=max_memory_bytes,
         on_progress=on_progress,
     ) as stream:
-        files_n, dirs_n, links_n = extract_tar_stream(stream, dst_dir, force=force)
+        files_n, dirs_n, links_n = extract_tar_stream(
+            stream, dst_dir, force=force, max_entries=max_entries, max_depth=max_depth
+        )
         # Drain any trailing TAR EOF blocks so MinBit footer XXH64 verification completes!
         while stream.read(65536):
             pass

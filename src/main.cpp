@@ -12,10 +12,83 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "codec/minbit_codec.hpp"
 #include "core/tar_stream.hpp"
 
 namespace {
+
+uint64_t current_pid() noexcept {
+#if defined(_WIN32)
+    return static_cast<uint64_t>(_getpid());
+#else
+    return static_cast<uint64_t>(::getpid());
+#endif
+}
+
+// Atomic output file writer: writes to a sibling temporary file and atomically renames
+// to final_path ONLY after full compression/decompression + XXH64 verification succeeds.
+// Automatically removes the partial temp file on any exception or failure!
+class AtomicOutputFile {
+public:
+    explicit AtomicOutputFile(const std::string& final_path) : final_path_(final_path) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const bool is_special =
+            (final_path == "/dev/null" || final_path == "NUL") ||
+            (fs::exists(final_path, ec) && !fs::is_regular_file(final_path, ec));
+        if (is_special) {
+            use_atomic_ = false;
+            out_.open(final_path, std::ios::binary | std::ios::trunc);
+        } else {
+            use_atomic_ = true;
+            tmp_path_ = final_path + ".minbit.tmp." + std::to_string(current_pid());
+            out_.open(tmp_path_, std::ios::binary | std::ios::trunc);
+        }
+        if (!out_) {
+            throw std::runtime_error("Cannot open output file: " + final_path);
+        }
+    }
+
+    ~AtomicOutputFile() {
+        if (out_.is_open()) out_.close();
+        if (use_atomic_ && !committed_ && !tmp_path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(tmp_path_, ec);
+        }
+    }
+
+    std::ostream& stream() { return out_; }
+
+    void commit() {
+        out_.flush();
+        if (!out_) {
+            throw std::runtime_error("I/O error flushing output file: " + final_path_);
+        }
+        out_.close();
+        if (use_atomic_) {
+            std::error_code ec;
+            std::filesystem::rename(tmp_path_, final_path_, ec);
+            if (ec) {
+                throw std::runtime_error("Cannot commit output file '" + final_path_ + "': " +
+                                         ec.message());
+            }
+            committed_ = true;
+        }
+    }
+
+private:
+    std::string final_path_;
+    std::string tmp_path_;
+    std::ofstream out_;
+    bool use_atomic_ = false;
+    bool committed_ = false;
+};
 
 // Null output stream buffer for `minbit t` (integrity verification without disk write).
 class NullStreamBuf final : public std::streambuf {
@@ -181,7 +254,7 @@ const char* transform_name(minbit::TransformId tid) {
 
 void print_usage() {
     std::cerr
-        << "MinBit v3.4.0 — Cross-Platform Streaming Minimum-Bit Lossless Compressor ["
+        << "MinBit v3.5.0 — Cross-Platform Streaming Minimum-Bit Lossless Compressor ["
         << minbit::active_simd_name() << ", " << minbit::MinBitCodec::resolve_threads(0)
         << " HW threads]\n"
         << "Usage:\n"
@@ -218,6 +291,7 @@ void print_usage() {
         << "  --mem-mb <N>     Cap total worker RAM budget in MiB (auto-scales thread count)\n"
         << "  --block-kb <N>   Explicit streaming block size in KiB (32..65536)\n"
         << "  --max-out-mb <N> Anti-zip-bomb maximum decoded output limit in MiB\n"
+        << "  --max-entries N  Anti-inode-bomb max TAR entries on extract (default 100000)\n"
         << "  --progress       Force live progress/ETA on stderr (auto on interactive TTY)\n"
         << "  --no-progress    Disable live progress output\n"
         << "  -q / --quiet     Suppress summary and progress status output\n";
@@ -242,7 +316,7 @@ int main(int argc, char** argv) {
 
     const std::string first = argv[1];
     if (first == "-V" || first == "--version" || first == "version") {
-        std::cout << "minbit 3.4.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
+        std::cout << "minbit 3.5.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
                   << ", simd=" << minbit::active_simd_name() << ")\n";
         return 0;
     }
@@ -270,6 +344,7 @@ int main(int argc, char** argv) {
     bool force = false;
     bool want_decompress = false;
     bool want_untar = false;
+    size_t max_entries = minbit::TarExtractStreamBuf::DEFAULT_MAX_ENTRIES;
     std::string out_dir;
     std::string explicit_out;
     std::vector<std::string> pos;
@@ -302,6 +377,9 @@ int main(int argc, char** argv) {
         } else if (a == "--max-out-mb" && i + 1 < argc) {
             long long mb = std::atoll(argv[++i]);
             if (mb > 0) dopt.max_output_bytes = static_cast<uint64_t>(mb) * 1024ULL * 1024ULL;
+        } else if (a == "--max-entries" && i + 1 < argc) {
+            long long me = std::atoll(argv[++i]);
+            if (me >= 0) max_entries = static_cast<size_t>(me);
         } else if ((a == "-C" || a == "--out-dir") && i + 1 < argc) {
             out_dir = argv[++i];
         } else if ((a == "-o" || a == "--output") && i + 1 < argc) {
@@ -320,7 +398,7 @@ int main(int argc, char** argv) {
             force_progress = false;
         } else if (a == "-q" || a == "--quiet") quiet = true;
         else if (a == "-V" || a == "--version") {
-            std::cout << "minbit 3.4.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
+            std::cout << "minbit 3.5.0 (format v" << static_cast<int>(minbit::MinBitCodec::VERSION)
                       << ", simd=" << minbit::active_simd_name() << ")\n";
             return 0;
         } else if (a == "-h" || a == "--help") {
@@ -403,15 +481,14 @@ int main(int argc, char** argv) {
                 if (!ec) opt.known_input_size = static_cast<uint64_t>(fsz);
             }
 
-            std::ofstream fout;
+            std::unique_ptr<AtomicOutputFile> atomic_out;
             if (!use_stdout) {
-                fout.open(out_path, std::ios::binary | std::ios::trunc);
-                if (!fout) throw std::runtime_error("Cannot open output file: " + out_path);
+                atomic_out = std::make_unique<AtomicOutputFile>(out_path);
             }
 
             std::istream& in_s = is_dir ? *tar_in_stream
                                         : (use_stdin ? std::cin : static_cast<std::istream&>(fin));
-            std::ostream& out_s = use_stdout ? std::cout : static_cast<std::ostream&>(fout);
+            std::ostream& out_s = use_stdout ? std::cout : atomic_out->stream();
 
             CliProgress prog("compress", show_progress);
             if (show_progress) {
@@ -419,6 +496,7 @@ int main(int argc, char** argv) {
             }
             minbit::CompressStats stats;
             minbit::MinBitCodec::compress_stream(in_s, out_s, opt, &stats);
+            if (atomic_out) atomic_out->commit();
             prog.finish();
 
             if (!quiet) {
@@ -492,7 +570,7 @@ int main(int argc, char** argv) {
 
             if (extract_tar) {
                 const std::string dest = out_dir.empty() ? "." : out_dir;
-                minbit::TarExtractStreamBuf tar_out_buf(dest, force);
+                minbit::TarExtractStreamBuf tar_out_buf(dest, force, max_entries);
                 std::ostream tar_out(&tar_out_buf);
                 tar_out.exceptions(std::ios::badbit);
 
@@ -521,12 +599,11 @@ int main(int argc, char** argv) {
                 }
             } else {
                 const bool use_stdout = (out_path == "-");
-                std::ofstream fout;
+                std::unique_ptr<AtomicOutputFile> atomic_out;
                 if (!use_stdout) {
-                    fout.open(out_path, std::ios::binary | std::ios::trunc);
-                    if (!fout) throw std::runtime_error("Cannot open output file: " + out_path);
+                    atomic_out = std::make_unique<AtomicOutputFile>(out_path);
                 }
-                std::ostream& out_s = use_stdout ? std::cout : static_cast<std::ostream&>(fout);
+                std::ostream& out_s = use_stdout ? std::cout : atomic_out->stream();
 
                 CliProgress prog("decompress", show_progress);
                 if (show_progress) {
@@ -534,6 +611,7 @@ int main(int argc, char** argv) {
                 }
                 minbit::DecompressStats dstats;
                 minbit::MinBitCodec::decompress_stream(in_s, out_s, dopt, &dstats);
+                if (atomic_out) atomic_out->commit();
                 prog.finish();
 
                 if (!quiet) {

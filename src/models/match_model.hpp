@@ -41,6 +41,49 @@ public:
         init_maps();
     }
 
+    // Reset all match state without reallocating or touching the sliding buffer `buf_`
+    // (every read of `buf_` is guarded by `pos_` / `total_bytes_`).
+    void reset() noexcept {
+        pos_ = 0;
+        total_bytes_ = 0;
+        std::memset(ht_short_.data(), 0, ht_short_.size() * sizeof(uint32_t));
+        std::memset(ht_mid_.data(), 0, ht_mid_.size() * sizeof(uint32_t));
+        std::memset(ht_long_.data(), 0, ht_long_.size() * sizeof(uint32_t));
+        std::memset(ht_vlong_.data(), 0, ht_vlong_.size() * sizeof(uint32_t));
+        std::memset(mut_states_.data(), 0, mut_states_.size());
+
+        primary_idx_ = 0;
+        primary_len_ = 0;
+        primary_exp_byte_ = 0;
+        primary_dist_bucket_ = 7;
+        primary_matched_ = false;
+
+        backup_idx_ = 0;
+        backup_len_ = 0;
+        backup_exp_byte_ = 0;
+        backup_matched_ = false;
+
+        shadow_idx_ = 0;
+        shadow_len_ = 0;
+
+        last_prim_exp_ = 0;
+        last_prim_used_ = false;
+        last_bak_exp_ = 0;
+        last_bak_used_ = false;
+
+        mut_idx_ = 0;
+        last_mut_state_ = 0;
+        last_mut_used_ = false;
+        pref_valid_ = false;
+        pref_hv_ = pref_hl_ = pref_hm_ = pref_hs_ = 0;
+
+        len_map_.reset();
+        dist_map_.reset();
+        backup_map_.reset();
+        mut_smap_.reset();
+        init_maps();
+    }
+
     inline uint8_t prev_byte(size_t offset) const noexcept {
         if (offset >= total_bytes_) return 0;
         return buf_[(pos_ - 1u - offset) & buf_mask_];
@@ -63,6 +106,23 @@ public:
         if (primary_len_ <= 15) return 5;
         if (primary_len_ <= 31) return 6;
         return 7;
+    }
+
+    // Early prefetch for match hash-chain buckets (overlapped with Direct/Indirect models).
+    inline void prefetch_search() noexcept {
+        if (total_bytes_ >= 3 && primary_len_ < 16) {
+            pref_hv_ = (total_bytes_ >= 12) ? (hash_vlong() * 2u) : 0u;
+            pref_hl_ = (total_bytes_ >= 8) ? (hash_long() * 4u) : 0u;
+            pref_hm_ = (total_bytes_ >= 5) ? (hash_mid() * 4u) : 0u;
+            pref_hs_ = hash_short() * 4u;
+            if (total_bytes_ >= 12) prefetch_read(&ht_vlong_[pref_hv_]);
+            if (total_bytes_ >= 8)  prefetch_read(&ht_long_[pref_hl_]);
+            if (total_bytes_ >= 5)  prefetch_read(&ht_mid_[pref_hm_]);
+            prefetch_read(&ht_short_[pref_hs_]);
+            pref_valid_ = true;
+        } else {
+            pref_valid_ = false;
+        }
     }
 
     void begin_byte() noexcept {
@@ -312,15 +372,24 @@ private:
             }
         };
 
-        // Precompute hashes & issue parallel prefetches for all 4 match tables
-        const size_t hv = (total_bytes_ >= 12) ? (hash_vlong() * 2u) : 0u;
-        const size_t hl = (total_bytes_ >= 8) ? (hash_long() * 4u) : 0u;
-        const size_t hm = (total_bytes_ >= 5) ? (hash_mid() * 4u) : 0u;
-        const size_t hs = (total_bytes_ >= 3) ? (hash_short() * 4u) : 0u;
-        if (total_bytes_ >= 12) prefetch_read(&ht_vlong_[hv]);
-        if (total_bytes_ >= 8)  prefetch_read(&ht_long_[hl]);
-        if (total_bytes_ >= 5)  prefetch_read(&ht_mid_[hm]);
-        if (total_bytes_ >= 3)  prefetch_read(&ht_short_[hs]);
+        // Reuse precomputed & prefetched hash indices when prefetch_search() was called early
+        size_t hv, hl, hm, hs;
+        if (pref_valid_) {
+            hv = pref_hv_;
+            hl = pref_hl_;
+            hm = pref_hm_;
+            hs = pref_hs_;
+            pref_valid_ = false;
+        } else {
+            hv = (total_bytes_ >= 12) ? (hash_vlong() * 2u) : 0u;
+            hl = (total_bytes_ >= 8) ? (hash_long() * 4u) : 0u;
+            hm = (total_bytes_ >= 5) ? (hash_mid() * 4u) : 0u;
+            hs = (total_bytes_ >= 3) ? (hash_short() * 4u) : 0u;
+            if (total_bytes_ >= 12) prefetch_read(&ht_vlong_[hv]);
+            if (total_bytes_ >= 8)  prefetch_read(&ht_long_[hl]);
+            if (total_bytes_ >= 5)  prefetch_read(&ht_mid_[hm]);
+            if (total_bytes_ >= 3)  prefetch_read(&ht_short_[hs]);
+        }
 
         // Check 1-byte edit shadow resync candidate first!
         if (shadow_len_ >= 4 && is_valid_match_pos(shadow_idx_)) {
@@ -365,29 +434,36 @@ private:
 
     void commit_byte(uint8_t b) noexcept {
         const uint32_t pos32 = static_cast<uint32_t>(pos_);
+        const size_t hs = (total_bytes_ >= 3) ? (hash_short() * 4u) : 0u;
+        const size_t hm = (total_bytes_ >= 5) ? (hash_mid() * 4u) : 0u;
+        const size_t hl = (total_bytes_ >= 8) ? (hash_long() * 4u) : 0u;
+        const size_t hv = (total_bytes_ >= 12) ? (hash_vlong() * 2u) : 0u;
+
+        // Overlap cache-line write-allocates across all 4 hash tables!
+        if (total_bytes_ >= 3)  prefetch_write(&ht_short_[hs]);
+        if (total_bytes_ >= 5)  prefetch_write(&ht_mid_[hm]);
+        if (total_bytes_ >= 8)  prefetch_write(&ht_long_[hl]);
+        if (total_bytes_ >= 12) prefetch_write(&ht_vlong_[hv]);
+
         if (total_bytes_ >= 3) {
-            const size_t hs = hash_short() * 4u;
             ht_short_[hs + 3] = ht_short_[hs + 2];
             ht_short_[hs + 2] = ht_short_[hs + 1];
             ht_short_[hs + 1] = ht_short_[hs];
             ht_short_[hs] = pos32;
         }
         if (total_bytes_ >= 5) {
-            const size_t hm = hash_mid() * 4u;
             ht_mid_[hm + 3] = ht_mid_[hm + 2];
             ht_mid_[hm + 2] = ht_mid_[hm + 1];
             ht_mid_[hm + 1] = ht_mid_[hm];
             ht_mid_[hm] = pos32;
         }
         if (total_bytes_ >= 8) {
-            const size_t hl = hash_long() * 4u;
             ht_long_[hl + 3] = ht_long_[hl + 2];
             ht_long_[hl + 2] = ht_long_[hl + 1];
             ht_long_[hl + 1] = ht_long_[hl];
             ht_long_[hl] = pos32;
         }
         if (total_bytes_ >= 12) {
-            const size_t hv = hash_vlong() * 2u;
             ht_vlong_[hv + 1] = ht_vlong_[hv];
             ht_vlong_[hv] = pos32;
         }
@@ -466,6 +542,8 @@ private:
     uint32_t mut_idx_ = 0;
     uint8_t last_mut_state_ = 0;
     bool last_mut_used_ = false;
+    bool pref_valid_ = false;
+    size_t pref_hv_ = 0, pref_hl_ = 0, pref_hm_ = 0, pref_hs_ = 0;
 
     DirectMap len_map_;
     DirectMap dist_map_;

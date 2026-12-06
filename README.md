@@ -40,7 +40,7 @@ Download CLI + `libminbit` + `include/minbit.h` directly from [GitHub Releases](
   - Self-contained IEEE-754 deterministic `det_exp` / `det_log` / `det_round` in [`src/core/simd.hpp`](src/core/simd.hpp) (no OS `libm` ULP divergence).
 - **Streaming Chunked Format (`.mbit` v3), Container-Aware RAM Safety & Security Hardening** ([`src/codec/minbit_codec.hpp`](src/codec/minbit_codec.hpp)):
   - Bounded-RAM pipelined multi-threaded compression & decompression for arbitrarily large files and Unix/Windows `stdin`/`stdout` pipes (`-` path), with **Linux cgroup v2/v1 container RAM detection**, in-flight buffer memory accounting, automatic 60% RAM thread capping on `-T0`, explicit `--mem-mb <N>`, and live `stderr` progress/ETA on interactive terminals.
-  - Header **CRC-16/CCITT**, per-block **IEEE CRC-32**, whole-stream **XXH64** + exact length/block-count footer, hard 64 MiB anti-OOM ceiling, and configurable `--max-out-mb` anti-zip-bomb guard.
+  - Header **CRC-16/CCITT**, per-block **IEEE CRC-32**, whole-stream **XXH64** + exact length/block-count footer, hard 64 MiB anti-OOM ceiling, configurable `--max-out-mb` anti-zip-bomb guard, **anti-CPU-bomb EOF-overrun abort**, **atomic temp-file → rename output writes**, kernel-level **`O_NOFOLLOW` TAR extraction** with anti-inode-bomb (`--max-entries`) & anti-depth-bomb limits, and **SLSA Build Provenance** on GitHub Releases.
   - Strict bijective per-block ARM64 (`BL`+`ADRP`) and x86 (`E8`/`E9`) BCJ filters ([`src/transforms/bcj_transform.hpp`](src/transforms/bcj_transform.hpp)) + automatic incompressible `RAW` fallback.
 - **Multi-Modal Adaptive Modeling**:
   - 24-context 64-byte cache-aligned `ContextMap` + zero-collision L2 `DirectSparseModel` + `IndirectModel` + 4-way multi-hash-chain `MatchModel` (3B/5B/8B/12B + shadow resync).
@@ -113,7 +113,7 @@ bash tests/test_cross_simd.sh   # Verify ARM64-NEON, x86-64 AVX2/SSSE3/SSE2, Sca
 ### C11 Library API (`include/minbit.h`)
 Link via CMake `find_package(minbit CONFIG REQUIRED)` (`minbit::minbit` / `minbit::shared` / `minbit::static`), `pkg-config --cflags --libs minbit`, or directly against `libminbit.a` / `libminbit.{dylib,so,dll}`:
 ```cmake
-find_package(minbit 3.4 CONFIG REQUIRED)
+find_package(minbit 3.5 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE minbit::minbit)
 ```
 ```c

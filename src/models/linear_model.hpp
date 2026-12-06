@@ -40,6 +40,14 @@ public:
               DirectMap(4 * 8 * 64, 511),
               DirectMap(4 * 8 * 64, 511),
           } {
+        init_diff_table();
+        reset();
+    }
+
+    void reset() noexcept {
+        for (size_t i = 0; i < NUM_FEATURES; ++i) {
+            maps_[i].reset();
+        }
         // Initialize 6-tap 2D NLMS near smooth minimum-variance 2D average (0.40W + 0.35N + 0.15NE + 0.10NW)
         nlms_w_[0] = 5734;  // N - W  (0.35)
         nlms_w_[1] = 2458;  // NE - W (0.15)
@@ -50,7 +58,23 @@ public:
         // Initialize per-column vertical AR slopes to 0.75 (12288 / 16384)
         col_w_.fill(12288);
 
-        init_diff_table();
+        pred_.fill(0);
+        grad_.fill(0);
+        last_dx_.fill(0);
+        last_p16_.fill(0);
+        last_nlms_q_ = 0;
+        last_nlms_delta_q_ = 0;
+        last_w_ = 0;
+        last_obs_lsb_ = 0;
+        last_nlms_wrap_ = false;
+        last_u16_lsb_ = false;
+        last_u16_msb_ = false;
+        last_col_ = 0;
+        last_vdiff_ = 0;
+        last_nc_ = 0;
+        med_pred_ = 0;
+        med_grad_ = 0;
+
         init_maps();
     }
 

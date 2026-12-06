@@ -65,7 +65,7 @@ class _FailingWriter:
 
 class TestMinBitPythonAPI(unittest.TestCase):
     def test_metadata(self) -> None:
-        self.assertEqual(minbit.version(), "3.4.0")
+        self.assertEqual(minbit.version(), "3.5.0")
         self.assertEqual(minbit.format_version(), 3)
         self.assertTrue(len(minbit.simd_backend()) > 0)
         self.assertTrue(os.path.isfile(minbit.library_path()))
@@ -323,7 +323,7 @@ class TestMinBitPythonAPI(unittest.TestCase):
             check=True,
             env=env,
         )
-        self.assertIn("3.4.0", ver.stdout)
+        self.assertIn("3.5.0", ver.stdout)
 
         # Full binary stdin -> stdout pipe round-trip using -0 shorthand flag
         raw = (b"Python CLI pipe streaming test payload 0123456789\n" * 2000)
@@ -543,6 +543,68 @@ class TestMinBitPythonAPI(unittest.TestCase):
             with self.assertRaises(ValueError):
                 minbit.extract_dir(evil_arc, root / "jail", force=True)
             self.assertFalse((root / "escaped.txt").exists())
+
+    def test_v35_security_and_atomic_output(self) -> None:
+        import struct
+        import time
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(ROOT / "python")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Atomic output write: corrupt .mbit MUST NOT leave partial dst or .minbit.tmp.* behind!
+            bad_arc = root / "corrupt.mbit"
+            bad_arc.write_bytes(minbit.compress(b"hello atomic test " * 200, level=0)[:-8])
+
+            py_dst = root / "py_out.bin"
+            r_py = subprocess.run(
+                [sys.executable, "-m", "minbit", "d", "-q", str(bad_arc), str(py_dst)],
+                env=env,
+                capture_output=True,
+            )
+            self.assertNotEqual(r_py.returncode, 0)
+            self.assertFalse(py_dst.exists())
+            self.assertEqual(list(root.glob("*.minbit.tmp.*")), [])
+
+            if CLI_BIN.is_file():
+                cpp_dst = root / "cpp_out.bin"
+                r_cpp = subprocess.run(
+                    [str(CLI_BIN), "d", "-q", str(bad_arc), str(cpp_dst)],
+                    capture_output=True,
+                )
+                self.assertNotEqual(r_cpp.returncode, 0)
+                self.assertFalse(cpp_dst.exists())
+                self.assertEqual(list(root.glob("*.minbit.tmp.*")), [])
+
+            # 2. TAR max_entries (anti-inode-bomb) and max_depth (anti-depth-bomb)
+            ds = root / "many_files"
+            (ds / "a" / "b" / "c" / "d" / "e").mkdir(parents=True)
+            for i in range(6):
+                (ds / f"f{i}.txt").write_bytes(f"file {i}\n".encode())
+            (ds / "a" / "b" / "c" / "d" / "e" / "deep.txt").write_bytes(b"deep")
+            arc = root / "many.tar.mbit"
+            minbit.compress_dir(ds, arc, level=0, threads=1)
+
+            with self.assertRaises(ValueError):
+                minbit.extract_dir(arc, root / "lim_entries", max_entries=3)
+            with self.assertRaises(ValueError):
+                minbit.extract_dir(arc, root / "lim_depth", max_depth=3)
+
+            # 3. Anti-CPU-bomb through Python API (forged 4-byte -> 64 MiB block aborts in <1s)
+            hdr10 = b"MBIT" + bytes([3, 2]) + struct.pack("<I", 64 * 1024 * 1024)
+            # CRC-16/CCITT
+            crc = 0xFFFF
+            for b in hdr10:
+                crc ^= b << 8
+                for _ in range(8):
+                    crc = ((crc << 1) ^ 0x1021) & 0xFFFF if (crc & 0x8000) else (crc << 1) & 0xFFFF
+            bomb = hdr10 + struct.pack("<H", crc) + bytes([0]) + struct.pack("<III", 64 * 1024 * 1024, 4, 0xDEADBEEF) + b"\xde\xad\xbe\xef"
+            t0 = time.monotonic()
+            with self.assertRaises(minbit.MinBitCorruptError):
+                minbit.decompress(bomb, threads=1)
+            self.assertLess(time.monotonic() - t0, 1.0)
 
 
 if __name__ == "__main__":

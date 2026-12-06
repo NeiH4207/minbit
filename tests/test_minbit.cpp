@@ -721,6 +721,150 @@ void test_tar_streaming_and_security() {
     std::cout << "[PASS] Streaming POSIX USTAR/PAX TAR round-trip, overwrite guard & Zip-Slip security\n";
 }
 
+void test_v35_speed_and_security() {
+    namespace fs = std::filesystem;
+
+    // 1. Predictor::reset() & FastPredictor::reset() MUST be 100% bit-exact with fresh construction!
+    std::vector<uint8_t> block_a(8192);
+    std::vector<uint8_t> block_b(4096);
+    {
+        std::mt19937 rng(0x3501234u);
+        for (size_t i = 0; i < block_a.size(); ++i) {
+            if (i < 3000) {
+                static const char xml[] = "<entry id=\"42\">The quick brown fox jumps!\n</entry>\n";
+                block_a[i] = static_cast<uint8_t>(xml[i % (sizeof(xml) - 1)]);
+            } else {
+                block_a[i] = static_cast<uint8_t>((i * 7 + (rng() & 31)) & 0xFFu);
+            }
+        }
+        for (size_t i = 0; i < block_b.size(); ++i) {
+            if (i < 2048) {
+                static const char code[] = "int main() { return minbit_compress(0xCAFE); }\n";
+                block_b[i] = static_cast<uint8_t>(code[i % (sizeof(code) - 1)]);
+            } else {
+                block_b[i] = static_cast<uint8_t>((i * 13 + (rng() & 15)) & 0xFFu);
+            }
+        }
+    }
+
+    auto encode_with = [](auto& pred, const std::vector<uint8_t>& data) {
+        std::vector<uint8_t> out;
+        ArithmeticEncoder enc(out);
+        for (uint8_t b : data) {
+            for (int bit = 7; bit >= 0; --bit) {
+                const uint16_t p = pred.predict();
+                const int y = (b >> bit) & 1;
+                enc.encode_bit(y, p);
+                pred.update(y);
+            }
+        }
+        enc.finish();
+        return out;
+    };
+
+    {
+        FastPredictor fp_reused;
+        (void)encode_with(fp_reused, block_a);
+        fp_reused.reset();
+        auto enc_reused = encode_with(fp_reused, block_b);
+
+        FastPredictor fp_fresh;
+        auto enc_fresh = encode_with(fp_fresh, block_b);
+        assert(enc_reused == enc_fresh);
+    }
+    {
+        Predictor p_reused(PredictorConfig::from_level(1));
+        (void)encode_with(p_reused, block_a);
+        p_reused.reset();
+        auto enc_reused = encode_with(p_reused, block_b);
+
+        Predictor p_fresh(PredictorConfig::from_level(1));
+        auto enc_fresh = encode_with(p_fresh, block_b);
+        assert(enc_reused == enc_fresh);
+    }
+
+    // 2. Anti-CPU-bomb: 4-byte payload claiming 64 MiB raw_size MUST abort rapidly via EOF overrun!
+    auto run_cpu_bomb = [](uint8_t level, const std::array<uint8_t, 4>& payload, double max_ms) {
+        std::vector<uint8_t> bomb;
+        uint8_t hdr[MinBitCodec::HEADER_SIZE_V3];
+        std::memcpy(hdr, MinBitCodec::MAGIC, 4);
+        hdr[4] = MinBitCodec::VERSION;
+        hdr[5] = level;
+        write_le32(hdr + 6, MinBitCodec::HARD_MAX_BLOCK_SIZE);
+        write_le16(hdr + 10, crc16_ccitt(hdr, 10));
+        bomb.insert(bomb.end(), hdr, hdr + sizeof(hdr));
+
+        uint8_t bhdr[MinBitCodec::BLOCK_HEADER_SIZE_V3];
+        bhdr[0] = 0u;  // compressed, no transform
+        write_le32(bhdr + 1, MinBitCodec::HARD_MAX_BLOCK_SIZE);  // forged 64 MiB claim!
+        write_le32(bhdr + 5, 4u);                                // only 4 payload bytes!
+        write_le32(bhdr + 9, 0xDEADBEEFu);
+        bomb.insert(bomb.end(), bhdr, bhdr + sizeof(bhdr));
+        bomb.insert(bomb.end(), payload.begin(), payload.end());
+
+        const auto t0 = std::chrono::steady_clock::now();
+        bool caught_eof = false;
+        try {
+            (void)MinBitCodec::decompress(bomb.data(), bomb.size(), nullptr, 1);
+        } catch (const std::runtime_error& e) {
+            caught_eof = std::string(e.what()).find("EOF overrun") != std::string::npos;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        assert(caught_eof);
+        assert(ms < max_ms);
+    };
+    run_cpu_bomb(2u, {0xDEu, 0xADu, 0xBEu, 0xEFu}, 500.0);
+    run_cpu_bomb(0u, {0x00u, 0x00u, 0x00u, 0x00u}, 1500.0);
+
+    // 3. TAR anti-inode-bomb (max_entries) & anti-depth-bomb (max_depth)
+    {
+        const fs::path base = fs::temp_directory_path() / "minbit_v35_tar_limits_test";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+
+        // 10 entries rejected by max_entries = 5
+        std::vector<uint8_t> many_tar;
+        for (int i = 0; i < 10; ++i) {
+            auto h = tar_detail::make_ustar_header("d/f" + std::to_string(i) + ".txt", 0644u, 0u, 0u, '0');
+            many_tar.insert(many_tar.end(), h.begin(), h.end());
+        }
+        many_tar.insert(many_tar.end(), 1024u, 0u);
+        bool hit_entries = false;
+        try {
+            TarExtractStreamBuf tb(base / "entries_out", true, /*max_entries=*/5u);
+            std::ostream os(&tb);
+            os.exceptions(std::ios::badbit);
+            os.write(reinterpret_cast<const char*>(many_tar.data()),
+                     static_cast<std::streamsize>(many_tar.size()));
+            tb.finish();
+        } catch (const std::runtime_error& e) {
+            hit_entries = std::string(e.what()).find("max_entries") != std::string::npos;
+        }
+        assert(hit_entries);
+
+        // 7-component path rejected by max_depth = 4
+        auto deep_h = tar_detail::make_ustar_header("a/b/c/d/e/f/g.txt", 0644u, 0u, 0u, '0');
+        std::vector<uint8_t> deep_tar(deep_h.begin(), deep_h.end());
+        deep_tar.insert(deep_tar.end(), 1024u, 0u);
+        bool hit_depth = false;
+        try {
+            TarExtractStreamBuf tb(base / "depth_out", true, 100u, /*max_depth=*/4u);
+            std::ostream os(&tb);
+            os.exceptions(std::ios::badbit);
+            os.write(reinterpret_cast<const char*>(deep_tar.data()),
+                     static_cast<std::streamsize>(deep_tar.size()));
+            tb.finish();
+        } catch (const std::runtime_error& e) {
+            hit_depth = std::string(e.what()).find("depth") != std::string::npos;
+        }
+        assert(hit_depth);
+        fs::remove_all(base, ec);
+    }
+
+    std::cout << "[PASS] v3.5.0 Predictor::reset() bit-exactness, anti-CPU-bomb & TAR inode/depth guards\n";
+}
+
 }  // namespace
 
 int main() {
@@ -734,6 +878,7 @@ int main() {
     test_security_hardening();
     test_ram_guard_and_progress();
     test_tar_streaming_and_security();
+    test_v35_speed_and_security();
     std::cout << "ALL MINBIT UNIT & SECURITY TESTS PASSED!\n";
     return 0;
 }

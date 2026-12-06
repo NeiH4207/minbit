@@ -33,7 +33,11 @@ public:
     }
 
     inline uint8_t next(uint8_t state, int bit) const noexcept {
-        return nex_[state][bit & 1];
+        return nex_[bit & 1][state];
+    }
+
+    inline const uint8_t* next_table(int bit) const noexcept {
+        return nex_[bit & 1].data();
     }
 
     // Initial 12-bit probability prior P(bit == 1 | state) in [1..4095].
@@ -66,7 +70,7 @@ private:
         int last = 0;
     };
 
-    std::array<std::array<uint8_t, 2>, 256> nex_{};
+    std::array<std::array<uint8_t, 256>, 2> nex_{};
     std::array<uint16_t, 256> init_p_{};
     std::array<uint8_t, 256> state_class_{};
     std::array<uint8_t, 256> dual_{};
@@ -205,14 +209,14 @@ private:
         for (int i = 0; i < 256; ++i) {
             const auto& d = st[i];
             if (i == 0) {
-                nex_[i][0] = 1;  // "0"
+                nex_[0][i] = 1;  // "0"
                 continue;
             }
             if (d.len > 0 && d.len < 3) {
                 int nlen = d.len + 1;
                 int nbits = (d.bits << 1) | 0;
                 int base = (nlen == 2) ? 3 : 7;
-                nex_[i][0] = static_cast<uint8_t>(base + nbits);
+                nex_[0][i] = static_cast<uint8_t>(base + nbits);
                 continue;
             }
 
@@ -235,12 +239,12 @@ private:
                 tn1 = std::max(1.0, tn1 * scale);
             }
 
-            nex_[i][0] = find_best_state(tn0, tn1, 0);
+            nex_[0][i] = find_best_state(tn0, tn1, 0);
         }
 
         // Enforce exact 0/1 symmetry for bit == 1 transitions!
         for (int i = 0; i < 256; ++i) {
-            nex_[i][1] = dual_[nex_[dual_[i]][0]];
+            nex_[1][i] = dual_[nex_[0][dual_[i]]];
         }
 
         // Compute initial probabilities, state classes, and cache replacement priority.

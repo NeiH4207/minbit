@@ -16,12 +16,34 @@ import json
 import os
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 import minbit
-from minbit._tar import TarDirStream, extract_tar_stream
+from minbit._tar import DEFAULT_MAX_ENTRIES, TarDirStream
+
+
+@contextmanager
+def _atomic_output_path(final_path: str) -> Iterator[str]:
+    """Write to a sibling temporary path and atomically replace `final_path` only on success."""
+    is_special = (final_path in ("/dev/null", "NUL")) or (
+        os.path.exists(final_path) and not os.path.isfile(final_path)
+    )
+    if is_special:
+        yield final_path
+        return
+    tmp_path = f"{final_path}.minbit.tmp.{os.getpid()}"
+    try:
+        yield tmp_path
+        os.replace(tmp_path, final_path)
+    except BaseException:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 class _NullWriter:
@@ -170,6 +192,7 @@ def _print_usage() -> None:
         "  --mem-mb <N>     Cap total worker RAM budget in MiB\n"
         "  --block-kb <N>   Explicit streaming block size in KiB (32..65536)\n"
         "  --max-out-mb <N> Anti-zip-bomb maximum decoded output limit in MiB\n"
+        "  --max-entries N  Anti-inode-bomb max TAR entries on extract (default 100000)\n"
         "  --progress / --no-progress / -q",
         file=sys.stderr,
     )
@@ -216,6 +239,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     force = False
     want_decompress = False
     want_untar = False
+    max_entries = DEFAULT_MAX_ENTRIES
     out_dir = ""
     explicit_out = ""
     pos: list[str] = []
@@ -246,6 +270,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             elif a == "--max-out-mb" and idx + 1 < len(raw_args):
                 idx += 1
                 max_out_mb = int(raw_args[idx])
+            elif a == "--max-entries" and idx + 1 < len(raw_args):
+                idx += 1
+                max_entries = max(0, int(raw_args[idx]))
             elif a in ("-C", "--out-dir") and idx + 1 < len(raw_args):
                 idx += 1
                 out_dir = raw_args[idx]
@@ -340,7 +367,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                     cb = (lambda d, _t: prog(d, tot_hint)) if show_prog else None
                     try:
                         with ExitStack() as stack:
-                            out_f = sys.stdout.buffer if use_stdout else stack.enter_context(builtins.open(out_path, "wb"))
+                            if use_stdout:
+                                out_f = sys.stdout.buffer
+                            else:
+                                tmp_out = stack.enter_context(_atomic_output_path(out_path))
+                                out_f = stack.enter_context(builtins.open(tmp_out, "wb"))
                             st = minbit.compress_stream(
                                 tar_stream,  # type: ignore[arg-type]
                                 out_f,
@@ -356,21 +387,26 @@ def main(argv: Optional[list[str]] = None) -> int:
                     finally:
                         tar_stream.close()
                 elif not use_stdin and not use_stdout:
-                    st = minbit.compress_file(
-                        in_path,
-                        out_path,
-                        level=level,
-                        threads=threads_c,
-                        block_size=bsz,
-                        auto_transform=auto_transform,
-                        allow_raw_fallback=allow_raw_fallback,
-                        max_memory_bytes=mem_bytes,
-                        on_progress=prog if show_prog else None,
-                    )
+                    with _atomic_output_path(out_path) as tmp_out:
+                        st = minbit.compress_file(
+                            in_path,
+                            tmp_out,
+                            level=level,
+                            threads=threads_c,
+                            block_size=bsz,
+                            auto_transform=auto_transform,
+                            allow_raw_fallback=allow_raw_fallback,
+                            max_memory_bytes=mem_bytes,
+                            on_progress=prog if show_prog else None,
+                        )
                 else:
                     with ExitStack() as stack:
                         in_f = sys.stdin.buffer if use_stdin else stack.enter_context(builtins.open(in_path, "rb"))
-                        out_f = sys.stdout.buffer if use_stdout else stack.enter_context(builtins.open(out_path, "wb"))
+                        if use_stdout:
+                            out_f = sys.stdout.buffer
+                        else:
+                            tmp_out = stack.enter_context(_atomic_output_path(out_path))
+                            out_f = stack.enter_context(builtins.open(tmp_out, "wb"))
                         st = minbit.compress_stream(
                             in_f,
                             out_f,
@@ -444,6 +480,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         src_arg,
                         dest,
                         force=force,
+                        max_entries=max_entries,
                         threads=threads_d,
                         max_output_bytes=max_out,
                         max_memory_bytes=mem_bytes,
@@ -468,18 +505,23 @@ def main(argv: Optional[list[str]] = None) -> int:
             prog = _CliProgress("decompress", show_prog)
             try:
                 if not use_stdin and not use_stdout:
-                    st = minbit.decompress_file(
-                        in_path,
-                        out_path,
-                        threads=threads_d,
-                        max_output_bytes=max_out,
-                        max_memory_bytes=mem_bytes,
-                        on_progress=prog if show_prog else None,
-                    )
+                    with _atomic_output_path(out_path) as tmp_out:
+                        st = minbit.decompress_file(
+                            in_path,
+                            tmp_out,
+                            threads=threads_d,
+                            max_output_bytes=max_out,
+                            max_memory_bytes=mem_bytes,
+                            on_progress=prog if show_prog else None,
+                        )
                 else:
                     with ExitStack() as stack:
                         in_f = sys.stdin.buffer if use_stdin else stack.enter_context(builtins.open(in_path, "rb"))
-                        out_f = sys.stdout.buffer if use_stdout else stack.enter_context(builtins.open(out_path, "wb"))
+                        if use_stdout:
+                            out_f = sys.stdout.buffer
+                        else:
+                            tmp_out = stack.enter_context(_atomic_output_path(out_path))
+                            out_f = stack.enter_context(builtins.open(tmp_out, "wb"))
                         st = minbit.decompress_stream(
                             in_f,
                             out_f,

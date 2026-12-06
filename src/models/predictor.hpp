@@ -149,19 +149,61 @@ public:
         begin_new_byte();
     }
 
+    // Reset all internal model and mixer states to an exact freshly-constructed state
+    // without reallocating memory (preserves hot virtual pages across blocks).
+    void reset() noexcept {
+        cmap_.reset();
+        match_.reset();
+        direct_.reset();
+        indirect_.reset();
+        word_.reset();
+        record_.reset();
+        linear_.reset();
+
+        mix0_.reset();
+        mix1_.reset();
+        mix2_.reset();
+        mix3_.reset();
+        mix4_.reset();
+        mix5_.reset();
+        mix6_.reset();
+        meta_a_.reset();
+        meta_b_.reset();
+        meta_c_.reset();
+
+        apm0_.reset();
+        apm1_.reset();
+        apm2_.reset();
+        apm3_.reset();
+        apm4_.reset();
+        cal_mixer_.reset();
+        apm_post_.reset();
+
+        s1_feat_.fill(0);
+        s2_feat_.fill(0);
+        s3_feat_.fill(0);
+
+        bit_pos_ = 0;
+        c0_ = 1u;
+        byte_run_ = 0;
+        b1_ = b2_ = b3_ = b4_ = 0;
+
+        begin_new_byte();
+    }
+
     inline uint16_t predict() noexcept {
         if (bit_pos_ == 4) {
-            cmap_.begin_low_nibble(static_cast<uint8_t>(c0_ & 0x0Fu));
+            cmap_.finish_low_nibble();
         }
 
-        // 1. Collect all 68 stretched Stage-1 features
+        // 1. Collect all 73 stretched Stage-1 features
         size_t p = 0;
-        p += cmap_.predict(bit_pos_, &s1_feat_[p]);             // [0..43]
-        p += direct_.predict(c0_, &s1_feat_[p]);                // [44..52]
-        p += match_.predict(bit_pos_, c0_, &s1_feat_[p]);       // [53..56]
-        p += indirect_.predict(c0_, &s1_feat_[p]);              // [57..62]
-        p += linear_.predict(bit_pos_, c0_, &s1_feat_[p]);      // [63..66]
-        s1_feat_[p++] = 256;                                    // [67] bias
+        p += cmap_.predict(bit_pos_, &s1_feat_[p]);             // [0..47]
+        p += direct_.predict(c0_, &s1_feat_[p]);                // [48..56]
+        p += match_.predict(bit_pos_, c0_, &s1_feat_[p]);       // [57..60]
+        p += indirect_.predict(c0_, &s1_feat_[p]);              // [61..66]
+        p += linear_.predict(bit_pos_, c0_, &s1_feat_[p]);      // [67..71]
+        s1_feat_[p++] = 256;                                    // [72] bias
 
         // 2. Stage-1 Ensemble of 7 orthogonal mixers (fused 4 + 3 SIMD batches)
         const uint32_t mlen_b = match_.match_len_bucket3();
@@ -171,15 +213,16 @@ public:
         const uint32_t o1_cls = bh_.state_class(direct_.order1_state());
         const uint32_t col_b = record_.col_bucket(match_.pos());
         const uint32_t lcol_b = word_.line_col_bucket();
+        const uint32_t bp = static_cast<uint32_t>(bit_pos_);
 
         LogisticMixer::predict_7(
             mix0_, c0_,
             mix1_, b1_,
-            mix2_, (mlen_b << 6) | (cls1 << 3) | static_cast<uint32_t>(bit_pos_),
-            mix3_, (cls2 << 6) | (cls1 << 3) | static_cast<uint32_t>(bit_pos_),
-            mix4_, (o0_cls << 5) | (o1_cls << 2) | static_cast<uint32_t>(bit_pos_ >> 1),
-            mix5_, (col_b << 6) | (lcol_b << 3) | static_cast<uint32_t>(bit_pos_),
-            mix6_, static_cast<uint32_t>(bit_pos_),
+            mix2_, (mlen_b << 6) | (cls1 << 3) | bp,
+            mix3_, (cls2 << 6) | (cls1 << 3) | bp,
+            mix4_, (o0_cls << 5) | (o1_cls << 2) | (bp >> 1),
+            mix5_, (col_b << 6) | (lcol_b << 3) | bp,
+            mix6_, bp,
             s1_feat_.data());
 
         // 3. Stage-2: 3 complementary Meta-Mixers combined in log-odds space (fused batch)
@@ -193,8 +236,8 @@ public:
         s2_feat_[7] = 256;
 
         LogisticMixer::predict_3(
-            meta_a_, (mlen_b << 3) | static_cast<uint32_t>(bit_pos_),
-            meta_b_, (cls1 << 3) | static_cast<uint32_t>(bit_pos_),
+            meta_a_, (mlen_b << 3) | bp,
+            meta_b_, (cls1 << 3) | bp,
             meta_c_, c0_,
             s2_feat_.data());
 
@@ -210,7 +253,7 @@ public:
         const uint32_t apm1_ctx = (static_cast<uint32_t>(b1_ & 0x3Fu) << 8) | c0_;
         const uint32_t apm2_ctx = (mlen_b << 8) | c0_;
         const uint32_t apm3_ctx = (cls2 << 11) | (cls1 << 8) | c0_;
-        const uint32_t apm4_ctx = (static_cast<uint32_t>(b1_) << 3) | static_cast<uint32_t>(bit_pos_);
+        const uint32_t apm4_ctx = (static_cast<uint32_t>(b1_) << 3) | bp;
 
         const uint16_t p_a1 = apm1_.predict(p_mid, apm1_ctx);
         const uint16_t p_a2 = apm2_.predict(p_mid, apm2_ctx);
@@ -225,7 +268,7 @@ public:
         s3_feat_[5] = pt_.stretch16(p_a4);
         s3_feat_[6] = 256;
 
-        const uint16_t p_cal = cal_mixer_.predict(s3_feat_.data(), static_cast<uint32_t>(bit_pos_));
+        const uint16_t p_cal = cal_mixer_.predict(s3_feat_.data(), bp);
 
         // 5. Stage-4: Cascaded Post-Calibration APM
         const uint32_t post_ctx = (static_cast<uint32_t>(b1_ & 0xF0u) << 4) | c0_;
@@ -237,6 +280,15 @@ public:
     }
 
     inline void update(int y) noexcept {
+        const uint32_t next_c0 = (static_cast<uint32_t>(c0_) << 1) | static_cast<uint32_t>(y);
+
+        // Overlap 24-context DRAM prefetches with the entire ~500-cycle bit update!
+        if (bit_pos_ == 3) {
+            cmap_.prefetch_low_nibble(static_cast<uint8_t>(next_c0 & 0x0Fu));
+        } else if (bit_pos_ == 6) {
+            cmap_.prefetch_hi_buckets();
+        }
+
         apm_post_.update(y);
         cal_mixer_.update(s3_feat_.data(), y);
         apm0_.update(y);
@@ -248,7 +300,6 @@ public:
         LogisticMixer::update_3(meta_a_, meta_b_, meta_c_, s2_feat_.data(), y);
         LogisticMixer::update_7(mix0_, mix1_, mix2_, mix3_, mix4_, mix5_, mix6_, s1_feat_.data(), y);
 
-        const uint32_t next_c0 = (static_cast<uint32_t>(c0_) << 1) | static_cast<uint32_t>(y);
         const uint8_t completed_byte = static_cast<uint8_t>(next_c0 & 0xFFu);
 
         cmap_.update(bit_pos_, y, completed_byte);
@@ -363,11 +414,14 @@ private:
             cmap_.set_hash(21u + i, rh[i]);
         }
 
-        cmap_.begin_byte();
+        // Overlap 24 ContextMap + 4 MatchModel DRAM prefetches with Direct/Indirect/Linear work!
+        cmap_.prefetch_byte();
+        match_.prefetch_search();
         direct_.begin_byte(b1_, b2_, b3_, b4_, byte_run_);
-        match_.begin_byte();
         indirect_.begin_byte(b1_, b2_, b3_, b4_);
+        match_.begin_byte();
         linear_.begin_byte(match_, record_);
+        cmap_.finish_begin_byte();
     }
 
     const ProbTables& pt_;

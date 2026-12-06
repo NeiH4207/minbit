@@ -2,6 +2,28 @@
 
 All notable changes to MinBit are documented in this file.
 
+## [3.5.0] - 2026-12-06
+
+### Zero-Bitstream-Change Speed Engine (+10%–28% Faster Encoding & Decoding)
+- **Per-Worker Reusable Predictors** (`Predictor::reset()`, `FastPredictor::reset()`, `src/codec/minbit_codec.hpp`): eliminates repeated per-block `mmap`/`munmap` allocations and kernel VM-lock page-fault storms across multi-block parallel and streaming workloads.
+- **Profiler-Driven `ContextMap` SoA & Overlapped DRAM Prefetching** (`src/models/context_map.hpp`, `src/models/predictor.hpp`, `src/models/fast_predictor.hpp`, `src/models/match_model.hpp`, `src/models/indirect_model.hpp`):
+  - Split hot per-bit vs. cold per-byte `ContextMap` state into compact L1-resident Structure-of-Arrays with a single shared nibble-tree node index and contiguous `BitHistoryTable::next_table(y)` transition lookup.
+  - Overlapped 24-context low-nibble prefetches with bit-3 updates, byte-start `ContextMap` + `MatchModel` prefetches with `Direct`/`Indirect`/`Linear` models, and high-bucket prefetches at bit 6 ahead of bit-7 run commits.
+- **4 KiB Buffered `ArithmeticEncoder`** (`src/core/arithmetic_coder.hpp`): eliminates per-byte `std::vector::push_back` checks on the arithmetic coding hot path.
+- **2-Stage Profile-Guided Optimization (PGO)** in `.github/workflows/release.yml` for macOS ARM64 (`clang` `-fprofile-instr-generate`/`-use`) and Linux x86-64 (`gcc` `-fprofile-generate`/`-use`) release binaries.
+- Measured on Apple M4 Pro (Silesia): `dickens -2` **+13.3% faster enc / +11.2% faster dec**, `dickens -3` **+11.4% faster enc / +28.3% faster dec** — with **100% bit-exact SHA-256 parity** against `v3.0.0`–`v3.4.0`.
+
+### Defense-in-Depth Security & Supply-Chain Hardening
+- **Anti-CPU-Bomb Guard (`ArithmeticDecoder::MAX_EOF_OVERRUN`)**: aborts forged/truncated arithmetic payloads (e.g., 4-byte payload claiming 64 MiB output) in microseconds instead of decoding millions of zero-padded bits before CRC-32 failure.
+- **Atomic Output Writes** (`src/main.cpp`, `python/minbit/__main__.py`): CLI file compression and decompression now write to `<dst>.minbit.tmp.<pid>` and atomically `rename()` / `os.replace()` only after full stream `XXH64` + `flush()` verification, automatically unlinking partial files on any error.
+- **Kernel-Level `O_NOFOLLOW` TAR Extraction & Bomb Guards** (`src/core/tar_stream.hpp`, `python/minbit/_tar.py`):
+  - Eliminates TOCTOU symlink replacement races on POSIX via `open(..., O_WRONLY | O_CREAT | O_NOFOLLOW | O_EXCL/O_TRUNC)`.
+  - Enforces configurable anti-inode-bomb (`max_entries = 100,000`, CLI `--max-entries <N>`) and anti-depth-bomb (`max_depth = 64`, `max_path_bytes = 4096`) limits across C++ and Python `minbit.extract_dir()`.
+- **Continuous Coverage-Guided `libFuzzer` + SLSA Build Provenance**:
+  - Added `tests/fuzz_libfuzzer.cpp` (fuzzing `minbit_inspect_header`, `minbit_decompress_alloc`, and `TarExtractStreamBuf` under ASan+UBSan) to CI (`sanitizers-and-stress-fuzz`) and `Makefile` (`make fuzz-libfuzzer`).
+  - Added `actions/attest-build-provenance@v2` in `.github/workflows/release.yml` so every release archive carries verifiable SLSA provenance (`gh attestation verify`).
+- **100% Bitstream Compatible**: Format `.mbit` v3 is unchanged; levels `0..4` remain bit-for-bit identical to `v3.0.0`–`v3.4.0`.
+
 ## [3.4.0] - 2026-12-06
 
 ### Shorthand `.mbit` UX & Zero-Dependency Streaming `.tar.mbit` Directory Archiving

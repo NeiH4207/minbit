@@ -37,8 +37,21 @@ def _lower_ext(archive_path: str) -> str:
     return archive_path[dot:].lower()
 
 
-def validate_tar_relpath(raw: str, *, allow_empty: bool = False) -> str:
-    """Strictly sanitize a TAR member path against Zip-Slip & absolute/drive paths."""
+DEFAULT_MAX_ENTRIES = 100_000
+DEFAULT_MAX_DEPTH = 64
+DEFAULT_MAX_PATH_BYTES = 4096
+
+
+def validate_tar_relpath(
+    raw: str,
+    *,
+    allow_empty: bool = False,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    max_path_bytes: int = DEFAULT_MAX_PATH_BYTES,
+) -> str:
+    """Strictly sanitize a TAR member path against Zip-Slip, depth & absolute/drive paths."""
+    if len(raw.encode("utf-8", errors="surrogateescape")) > max_path_bytes:
+        raise ValueError("minbit tar: entry path exceeds maximum allowed byte length")
     if "\x00" in raw:
         raise ValueError("minbit tar: rejected entry path containing NUL byte")
     if not raw:
@@ -57,6 +70,8 @@ def validate_tar_relpath(raw: str, *, allow_empty: bool = False) -> str:
         if _has_windows_drive_prefix(seg):
             raise ValueError(f"minbit tar: rejected Windows drive component in path: {raw}")
         parts.append(seg)
+        if max_depth > 0 and len(parts) > max_depth:
+            raise ValueError(f"minbit tar: entry path exceeds maximum directory depth ({max_depth})")
 
     if not parts:
         if allow_empty:
@@ -344,11 +359,44 @@ def _ensure_no_symlink_components(dest_root: Path, rel_parts: list[str]) -> None
             raise ValueError(f"minbit tar: refused to traverse or overwrite symlink component: {cur}")
 
 
+def _open_nofollow_write(full_p: Path, mode: int, force: bool) -> BinaryIO:
+    """Open file for writing using kernel O_NOFOLLOW + O_EXCL on POSIX (eliminates TOCTOU)."""
+    if os.name != "nt":
+        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        flags |= os.O_TRUNC if force else os.O_EXCL
+        perms = (mode & 0o777) or 0o644
+        try:
+            fd = os.open(full_p, flags, perms)
+        except FileExistsError:
+            raise FileExistsError(
+                f"Refusing to overwrite existing file '{full_p}' (pass -f/--force to overwrite)"
+            ) from None
+        except OSError as exc:
+            if getattr(exc, "errno", None) == getattr(os, "ELOOP", 62):
+                raise ValueError(f"minbit tar: refused to overwrite existing symlink (O_NOFOLLOW): {full_p}") from None
+            raise
+        if mode & 0o777:
+            try:
+                os.fchmod(fd, mode & 0o777)
+            except (AttributeError, OSError):
+                pass
+        return os.fdopen(fd, "wb")
+    if full_p.is_symlink():
+        raise ValueError(f"minbit tar: refused to overwrite existing symlink: {full_p}")
+    if full_p.exists() and not force:
+        raise FileExistsError(
+            f"Refusing to overwrite existing file '{full_p}' (pass -f/--force to overwrite)"
+        )
+    return open(full_p, "wb")
+
+
 def extract_tar_stream(
     src_stream: BinaryIO,
     dest_dir: PathLike,
     *,
     force: bool = False,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+    max_depth: int = DEFAULT_MAX_DEPTH,
 ) -> tuple[int, int, int]:
     """Safely stream-extract a POSIX/GNU TAR stream from `src_stream` into `dest_dir`."""
     dest_root = Path(os.fspath(dest_dir) or ".")
@@ -357,13 +405,25 @@ def extract_tar_stream(
     files_n = 0
     dirs_n = 0
     links_n = 0
+    total_entries = 0
 
     with tarfile.open(fileobj=src_stream, mode="r|") as tf:
         for member in tf:
             is_dir = member.isdir() or member.name.endswith("/")
-            clean_rel = validate_tar_relpath(member.name, allow_empty=is_dir)
+            clean_rel = validate_tar_relpath(
+                member.name,
+                allow_empty=is_dir,
+                max_depth=max_depth,
+                max_path_bytes=DEFAULT_MAX_PATH_BYTES,
+            )
             if not clean_rel and is_dir:
                 continue
+
+            if max_entries > 0 and total_entries >= max_entries:
+                raise ValueError(
+                    f"minbit tar: archive exceeds max_entries limit ({max_entries}, anti-inode-bomb guard)"
+                )
+            total_entries += 1
 
             parts = clean_rel.split("/")
             full_p = dest_root.joinpath(*parts)
@@ -375,25 +435,14 @@ def extract_tar_stream(
             elif member.isreg():
                 _ensure_no_symlink_components(dest_root, parts[:-1])
                 full_p.parent.mkdir(parents=True, exist_ok=True)
-                if full_p.is_symlink():
-                    raise ValueError(f"minbit tar: refused to overwrite existing symlink: {full_p}")
-                if full_p.exists() and not force:
-                    raise FileExistsError(
-                        f"Refusing to overwrite existing file '{full_p}' (pass -f/--force to overwrite)"
-                    )
                 src_f = tf.extractfile(member)
-                with open(full_p, "wb") as dst_f:
+                with _open_nofollow_write(full_p, member.mode, force) as dst_f:
                     if src_f is not None:
                         while True:
                             chunk = src_f.read(_CHUNK_SIZE)
                             if not chunk:
                                 break
                             dst_f.write(chunk)
-                if os.name != "nt" and (member.mode & 0o777):
-                    try:
-                        os.chmod(full_p, member.mode & 0o777)
-                    except OSError:
-                        pass
                 files_n += 1
             elif member.issym():
                 validate_tar_symlink_target(clean_rel, member.linkname)

@@ -4,11 +4,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "../core/bit_history.hpp"
 #include "../core/hash.hpp"
 #include "../core/prob_tables.hpp"
+#include "../core/simd.hpp"
 
 namespace minbit {
 
@@ -31,6 +33,16 @@ public:
           hist5_(65536, 0),
           states_flat_(NUM_FEATURES * 65536u, 0),
           smap_flat_(NUM_FEATURES * 256u) {
+        reset();
+    }
+
+    void reset() noexcept {
+        std::memset(hist1_.data(), 0, hist1_.size());
+        std::memset(hist2_.data(), 0, hist2_.size());
+        std::memset(hist3_.data(), 0, hist3_.size());
+        std::memset(hist4_.data(), 0, hist4_.size());
+        std::memset(hist5_.data(), 0, hist5_.size());
+        std::memset(states_flat_.data(), 0, states_flat_.size());
         for (size_t i = 0; i < NUM_FEATURES; ++i) {
             uint32_t* row = &smap_flat_[i * 256u];
             for (int s = 0; s < 256; ++s) {
@@ -38,6 +50,10 @@ public:
                 row[s] = (p22 << 10) | 0u;
             }
         }
+        k1_ = k2_ = k3_ = k4_ = k5_ = 0;
+        h_.fill(0);
+        last_idx_.fill(0);
+        last_st_.fill(0);
     }
 
     inline void begin_byte(uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4) noexcept {
@@ -53,6 +69,9 @@ public:
                   (static_cast<uint64_t>(b3) << 8) | b4) &
             h4_mask_);
         k5_ = (static_cast<uint32_t>(b2) << 8) | b4;
+
+        prefetch_read(&hist3_[k3_]);
+        prefetch_read(&hist4_[k4_]);
 
         h_[0] = hist1_[k1_];
         h_[1] = hist2_[k2_];
@@ -77,6 +96,7 @@ public:
 
     inline void update(int bit_pos, int y, uint8_t full_byte) noexcept {
         const int32_t target = y ? (1 << 22) : 0;
+        const uint8_t* bh_next = bh_.next_table(y);
         for (size_t i = 0; i < NUM_FEATURES; ++i) {
             const uint8_t s = last_st_[i];
             const uint32_t nz = (s != 0u) ? 1u : 0u;
@@ -90,7 +110,7 @@ public:
             const int32_t next_p = std::clamp(static_cast<int32_t>(p22) + step, 1, (1 << 22) - 1);
             entry = (static_cast<uint32_t>(next_p) << 10) | n;
 
-            states_flat_[last_idx_[i]] = bh_.next(s, y);
+            states_flat_[last_idx_[i]] = bh_next[s];
         }
         if (bit_pos == 7) {
             hist1_[k1_] = full_byte;

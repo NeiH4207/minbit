@@ -6,6 +6,7 @@
 
 #include "bit_history.hpp"
 #include "prob_tables.hpp"
+#include "simd.hpp"
 
 namespace minbit {
 
@@ -17,6 +18,11 @@ public:
           num_contexts_(num_contexts),
           limit_(std::min(limit, 1023u)),
           table_(static_cast<size_t>(num_contexts) * 256u) {
+        reset();
+    }
+
+    void reset() noexcept {
+        last_idx_ = 0;
         const auto& bh = BitHistoryTable::instance();
         for (uint32_t c = 0; c < num_contexts_; ++c) {
             uint32_t* row = &table_[static_cast<size_t>(c) * 256u];
@@ -64,6 +70,11 @@ public:
         : pt_(ProbTables::instance()),
           limit_(std::min(limit, 1023u)),
           table_(size) {
+        reset();
+    }
+
+    void reset() noexcept {
+        last_idx_ = 0;
         const uint32_t init_p22 = 1u << 21;  // 0.5
         for (auto& e : table_) {
             e = (init_p22 << 10) | 0u;
@@ -122,17 +133,34 @@ public:
         : pt_(ProbTables::instance()),
           num_contexts_(num_contexts),
           limit_(std::min(limit, 1023u)),
+          init_count_(std::min(init_count, std::min(limit, 1023u))),
           table_(static_cast<size_t>(num_contexts) * BINS) {
-        const uint32_t n0 = std::min(init_count, limit_);
+        reset();
+    }
+
+    void reset() noexcept {
+        last_idx_ = 0;
+        last_w_ = 0;
+        uint32_t init_row[BINS];
+        for (int b = 0; b < BINS; ++b) {
+            int d = -3072 + b * 128;
+            uint32_t p16 = pt_.squash(d);
+            uint32_t p22 = p16 << 6;
+            init_row[b] = (p22 << 10) | init_count_;
+        }
         for (uint32_t c = 0; c < num_contexts_; ++c) {
             uint32_t* row = &table_[static_cast<size_t>(c) * BINS];
             for (int b = 0; b < BINS; ++b) {
-                int d = -3072 + b * 128;
-                uint32_t p16 = pt_.squash(d);
-                uint32_t p22 = p16 << 6;
-                row[b] = (p22 << 10) | n0;
+                row[b] = init_row[b];
             }
         }
+    }
+
+    inline void prefetch_ctx(uint32_t ctx) const noexcept {
+        const uint32_t* row = &table_[static_cast<size_t>(ctx) * BINS];
+        prefetch_write(row);
+        prefetch_write(row + 16);
+        prefetch_write(row + 32);
     }
 
     inline uint16_t predict(uint16_t p16, uint32_t ctx) noexcept {
@@ -175,6 +203,7 @@ private:
     const ProbTables& pt_;
     uint32_t num_contexts_;
     uint32_t limit_;
+    uint32_t init_count_;
     size_t last_idx_ = 0;
     uint32_t last_w_ = 0;
     std::vector<uint32_t> table_;

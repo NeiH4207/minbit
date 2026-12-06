@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "../core/bit_history.hpp"
@@ -99,9 +100,65 @@ public:
         begin_new_byte();
     }
 
+    // Reset all internal model and mixer states without reallocating memory.
+    void reset() noexcept {
+        cmap_.reset();
+        match_.reset();
+        word_.reset();
+        record_.reset();
+        linear_.reset();
+
+        std::memset(dir_st0_.data(), 0, dir_st0_.size());
+        std::memset(dir_st1_.data(), 0, dir_st1_.size());
+        std::memset(dir_s2_.data(), 0, dir_s2_.size());
+        std::memset(dir_s4_.data(), 0, dir_s4_.size());
+        std::memset(dir_cls_.data(), 0, dir_cls_.size());
+        std::memset(dir_run_.data(), 0, dir_run_.size());
+        std::memset(icm_h1_.data(), 0, icm_h1_.size());
+        std::memset(icm_h2_.data(), 0, icm_h2_.size());
+        std::memset(icm_st_.data(), 0, icm_st_.size());
+
+        for (size_t i = 0; i < NUM_DIRECT; ++i) {
+            for (int s = 0; s < 256; ++s) {
+                uint32_t p22 = static_cast<uint32_t>(bh_.init_prob(static_cast<uint8_t>(s))) << 10;
+                dir_smap_[i * 256u + s] = (p22 << 10) | 0u;
+            }
+        }
+        for (size_t i = 0; i < NUM_ICM; ++i) {
+            for (int s = 0; s < 256; ++s) {
+                uint32_t p22 = static_cast<uint32_t>(bh_.init_prob(static_cast<uint8_t>(s))) << 10;
+                icm_smap_[i * 256u + s] = (p22 << 10) | 0u;
+            }
+        }
+
+        dir_idx_.fill(0);
+        dir_s_.fill(0);
+        icm_cur_.fill(0);
+        icm_idx_.fill(0);
+        icm_s_.fill(0);
+
+        mix0_.reset();
+        mix1_.reset();
+        mix2_.reset();
+        apm0_.reset();
+        apm1_.reset();
+
+        feat_.fill(0);
+        lin_buf_.fill(0);
+
+        bit_pos_ = 0;
+        c0_ = 1u;
+        byte_run_ = 0;
+        cls3_ = 0;
+        run_b_ = 0;
+        b1_ = b2_ = b3_ = b4_ = 0;
+
+        begin_new_byte();
+    }
+
     inline uint16_t predict() noexcept {
         if (bit_pos_ == 4) {
-            cmap_.begin_low_nibble(static_cast<uint8_t>(c0_ & 0x0Fu));
+            cmap_.finish_low_nibble();
         }
 
         size_t p = 0;
@@ -151,10 +208,11 @@ public:
         // Fused 3-mixer evaluation (only 32 features = 2 AVX2 / 4 NEON vectors!)
         const uint32_t mlen_b = match_.match_len_bucket3();
         const uint32_t cls1 = byte_class(b1_);
+        const uint32_t bp = static_cast<uint32_t>(bit_pos_);
         LogisticMixer::predict_3(
             mix0_, c0_,
-            mix1_, (mlen_b << 6) | (cls1 << 3) | static_cast<uint32_t>(bit_pos_),
-            mix2_, static_cast<uint32_t>(bit_pos_),
+            mix1_, (mlen_b << 6) | (cls1 << 3) | bp,
+            mix2_, bp,
             feat_.data());
 
         const int d_mix = (static_cast<int>(mix0_.last_stretched()) * 2 +
@@ -174,11 +232,17 @@ public:
     }
 
     inline void update(int y) noexcept {
+        const uint32_t next_c0 = (static_cast<uint32_t>(c0_) << 1) | static_cast<uint32_t>(y);
+        if (bit_pos_ == 3) {
+            cmap_.prefetch_low_nibble(static_cast<uint8_t>(next_c0 & 0x0Fu));
+        } else if (bit_pos_ == 6) {
+            cmap_.prefetch_hi_buckets();
+        }
+
         apm1_.update(y);
         apm0_.update(y);
         LogisticMixer::update_3(mix0_, mix1_, mix2_, feat_.data(), y);
 
-        const uint32_t next_c0 = (static_cast<uint32_t>(c0_) << 1) | static_cast<uint32_t>(y);
         const uint8_t completed_byte = static_cast<uint8_t>(next_c0 & 0xFFu);
 
         cmap_.update(bit_pos_, y, completed_byte);
@@ -199,12 +263,13 @@ public:
             const int32_t step = static_cast<int32_t>((static_cast<int64_t>(err) * pt_.div_tab(n)) >> 16) & mask;
             entry = (static_cast<uint32_t>(std::clamp(static_cast<int32_t>(p22) + step, 1, (1 << 22) - 1)) << 10) | n;
         }
-        dir_st0_[dir_idx_[0]] = bh_.next(dir_s_[0], y);
-        dir_st1_[dir_idx_[1]] = bh_.next(dir_s_[1], y);
-        dir_s2_[dir_idx_[2]] = bh_.next(dir_s_[2], y);
-        dir_s4_[dir_idx_[3]] = bh_.next(dir_s_[3], y);
-        dir_cls_[dir_idx_[4]] = bh_.next(dir_s_[4], y);
-        dir_run_[dir_idx_[5]] = bh_.next(dir_s_[5], y);
+        const uint8_t* bh_next = bh_.next_table(y);
+        dir_st0_[dir_idx_[0]] = bh_next[dir_s_[0]];
+        dir_st1_[dir_idx_[1]] = bh_next[dir_s_[1]];
+        dir_s2_[dir_idx_[2]] = bh_next[dir_s_[2]];
+        dir_s4_[dir_idx_[3]] = bh_next[dir_s_[3]];
+        dir_cls_[dir_idx_[4]] = bh_next[dir_s_[4]];
+        dir_run_[dir_idx_[5]] = bh_next[dir_s_[5]];
 
         for (size_t i = 0; i < NUM_ICM; ++i) {
             const uint8_t s = icm_s_[i];
@@ -217,7 +282,7 @@ public:
             const int32_t err = target - static_cast<int32_t>(p22);
             const int32_t step = static_cast<int32_t>((static_cast<int64_t>(err) * pt_.div_tab(n)) >> 16) & mask;
             entry = (static_cast<uint32_t>(std::clamp(static_cast<int32_t>(p22) + step, 1, (1 << 22) - 1)) << 10) | n;
-            icm_st_[icm_idx_[i]] = bh_.next(s, y);
+            icm_st_[icm_idx_[i]] = bh_next[s];
         }
 
         if (bit_pos_ == 7) {
@@ -263,16 +328,17 @@ private:
         cmap_.set_hash(6, wh[1]);  // word bigram
         cmap_.set_hash(7, rh[0]);  // 2D spatial (N, W)
 
-        cmap_.begin_byte();
-        match_.begin_byte();
-        linear_.begin_byte(match_, record_);
-
+        cmap_.prefetch_byte();
+        match_.prefetch_search();
         cls3_ = (static_cast<uint32_t>(byte_class(b3_)) << 6) |
                 (static_cast<uint32_t>(byte_class(b2_)) << 3) |
                 static_cast<uint32_t>(byte_class(b1_));
         run_b_ = (byte_run_ < 15u) ? byte_run_ : 15u;
         icm_cur_[0] = icm_h1_[b1_];
         icm_cur_[1] = icm_h2_[(static_cast<uint32_t>(b1_) << 8) | b2_];
+        match_.begin_byte();
+        linear_.begin_byte(match_, record_);
+        cmap_.finish_begin_byte();
     }
 
     const ProbTables& pt_;
